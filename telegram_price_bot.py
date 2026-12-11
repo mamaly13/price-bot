@@ -57,8 +57,6 @@ _fear_greed_cache: dict = {
     "updated": 0.0,
 }
 
-_user_keyboard_state: dict = {}
-
 # حالت‌های مکالمه ماشین‌حساب
 WAITING_ASSET, WAITING_TARGET = range(2)
 
@@ -685,7 +683,8 @@ def parse_asset_input(text: str):
 
 # ==================== کیبوردها ====================
 
-def full_reply_keyboard() -> ReplyKeyboardMarkup:
+def main_reply_keyboard() -> ReplyKeyboardMarkup:
+    """کیبورد اصلی (فلش بومی تلگرام خودش جمع و بازش می‌کند)"""
     rows = [
         [KeyboardButton("₿ بیت‌کوین"), KeyboardButton("⟠ اتریوم")],
         [KeyboardButton("🟡 بایننس کوین"), KeyboardButton("◎ سولانا")],
@@ -698,24 +697,14 @@ def full_reply_keyboard() -> ReplyKeyboardMarkup:
         [KeyboardButton("🥈 نقره ۹۹۹"), KeyboardButton("🧠 شاخص ترس و طمع")],
         [KeyboardButton("📊 ماشین حساب سود و ضرر")],
         [KeyboardButton("📍 آدرس"), KeyboardButton("📖 راهنما")],
-        [KeyboardButton("🔽 بستن منو"), KeyboardButton("🏠 منوی اصلی")],
+        [KeyboardButton("🏠 منوی اصلی")],
     ]
-    return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True,
-                               input_field_placeholder="ارز یا مبلغ مورد نظر را بنویسید...")
-
-
-def collapsed_reply_keyboard() -> ReplyKeyboardMarkup:
-    rows = [
-        [KeyboardButton("🔼 باز کردن منو"), KeyboardButton("🏠 منوی اصلی")],
-        [KeyboardButton("📊 ماشین حساب سود و ضرر"), KeyboardButton("📖 راهنما")],
-    ]
-    return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True,
-                               input_field_placeholder="منو بسته است")
-
-
-def get_user_keyboard(user_id: int) -> ReplyKeyboardMarkup:
-    is_full = _user_keyboard_state.get(user_id, True)
-    return full_reply_keyboard() if is_full else collapsed_reply_keyboard()
+    return ReplyKeyboardMarkup(
+        rows,
+        resize_keyboard=True,
+        is_persistent=True,
+        input_field_placeholder="ارز یا مبلغ مورد نظر را بنویسید..."
+    )
 
 
 def cancel_keyboard() -> ReplyKeyboardMarkup:
@@ -764,7 +753,7 @@ async def profit_asset_received(update: Update, context: ContextTypes.DEFAULT_TY
     if text in ("❌ انصراف", "انصراف"):
         await update.message.reply_text(
             "عملیات لغو شد.",
-            reply_markup=get_user_keyboard(update.effective_user.id)
+            reply_markup=main_reply_keyboard()
         )
         return ConversationHandler.END
 
@@ -814,7 +803,7 @@ async def profit_target_received(update: Update, context: ContextTypes.DEFAULT_T
     if text in ("❌ انصراف", "انصراف"):
         await update.message.reply_text(
             "عملیات لغو شد.",
-            reply_markup=get_user_keyboard(user_id)
+            reply_markup=main_reply_keyboard()
         )
         return ConversationHandler.END
 
@@ -839,7 +828,7 @@ async def profit_target_received(update: Update, context: ContextTypes.DEFAULT_T
     if not amount or not symbol:
         await update.message.reply_text(
             "خطایی رخ داد. لطفاً دوباره از اول شروع کن.",
-            reply_markup=get_user_keyboard(user_id)
+            reply_markup=main_reply_keyboard()
         )
         return ConversationHandler.END
 
@@ -849,7 +838,7 @@ async def profit_target_received(update: Update, context: ContextTypes.DEFAULT_T
     if current_price is None or current_price <= 0:
         await update.message.reply_text(
             "❌ خطا در دریافت قیمت فعلی. لطفاً چند لحظه بعد دوباره امتحان کن.",
-            reply_markup=get_user_keyboard(user_id)
+            reply_markup=main_reply_keyboard()
         )
         return ConversationHandler.END
 
@@ -887,7 +876,7 @@ async def profit_target_received(update: Update, context: ContextTypes.DEFAULT_T
     await update.message.reply_text(
         msg,
         parse_mode="Markdown",
-        reply_markup=get_user_keyboard(user_id)
+        reply_markup=main_reply_keyboard()
     )
     return ConversationHandler.END
 
@@ -895,7 +884,7 @@ async def profit_target_received(update: Update, context: ContextTypes.DEFAULT_T
 async def profit_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "عملیات لغو شد.",
-        reply_markup=get_user_keyboard(update.effective_user.id)
+        reply_markup=main_reply_keyboard()
     )
     return ConversationHandler.END
 
@@ -904,13 +893,13 @@ async def profit_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
-    _user_keyboard_state[user_id] = True
+    
     await update.message.reply_text(
         "👋 سلام!\n\nاز دکمه‌های پایین صفحه یکی از ارزها رو انتخاب کن،\n"
         "یا مستقیم بنویس (مثل `2 بیت‌کوین` یا `500000 تومان`).\n\n"
         "برای محاسبه سود و ضرر از دکمه\n"
         "«📊 ماشین حساب سود و ضرر» استفاده کن.",
-        reply_markup=full_reply_keyboard(),
+        reply_markup=main_reply_keyboard(),
         parse_mode="Markdown",
     )
 
@@ -954,12 +943,6 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "",
         "〰️〰️〰️〰️〰️〰️〰️〰️〰️",
         "",
-        "🔽 *منوی جمع‌شونده:*",
-        "با «🔽 بستن منو» کیبورد کوچک می‌شود",
-        "با «🔼 باز کردن منو» دوباره کامل می‌شود",
-        "",
-        "〰️〰️〰️〰️〰️〰️〰️〰️〰️",
-        "",
         "📍 آدرس / 🧠 شاخص ترس و طمع / 📖 راهنما",
         "",
         "📌 دستورها: /start   /help",
@@ -967,7 +950,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "\n".join(lines),
         parse_mode="Markdown",
-        reply_markup=get_user_keyboard(user_id),
+        reply_markup=main_reply_keyboard(),
     )
 
 
@@ -1109,26 +1092,15 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.message.chat_id
     user_id = update.effective_user.id
 
-    # منوی جمع‌شونده
-    if text in ("🔽 بستن منو", "بستن منو"):
-        _user_keyboard_state[user_id] = False
-        await update.message.reply_text("🔽 منو بسته شد.", reply_markup=collapsed_reply_keyboard())
-        return
-
-    if text in ("🔼 باز کردن منو", "باز کردن منو"):
-        _user_keyboard_state[user_id] = True
-        await update.message.reply_text("🔼 منو باز شد.", reply_markup=full_reply_keyboard())
-        return
-
     if text in ("📖 راهنما", "راهنما"):
         await help_command(update, context)
         return
 
     if text in ("🏠 منوی اصلی", "منوی اصلی"):
-        _user_keyboard_state[user_id] = True
+        
         await update.message.reply_text(
             "👋 منوی اصلی\nاز دکمه‌ها استفاده کن یا مستقیم بنویس.",
-            reply_markup=full_reply_keyboard()
+            reply_markup=main_reply_keyboard()
         )
         return
 
@@ -1136,7 +1108,7 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(
             "[\U0001f5fa مسیریابی با نشان](https://nshn.ir/d1sb1VKlWJJNOT)",
             parse_mode="Markdown",
-            reply_markup=get_user_keyboard(user_id)
+            reply_markup=main_reply_keyboard()
         )
         return
 
@@ -1158,9 +1130,9 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     toman_all = parse_toman_all(text)
     if toman_all is not None:
         await update.message.reply_text(build_all_currencies_msg1(toman_all), parse_mode="Markdown",
-                                        reply_markup=get_user_keyboard(user_id))
+                                        reply_markup=main_reply_keyboard())
         await update.message.reply_text(build_all_currencies_msg2(toman_all), parse_mode="Markdown",
-                                        reply_markup=get_user_keyboard(user_id))
+                                        reply_markup=main_reply_keyboard())
         return
 
     result = parse_calc(text)
@@ -1178,12 +1150,12 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     msg = (f"{info['emoji']} *{fmt_toman(amount)} تومان*\n\n"
                            f"🔸 معادل: `{qty:.4f}` {unit} {info['name']}\n\n"
                            f"_قیمت هر {unit}: {fmt_toman(price)} تومان_")
-                    await update.message.reply_text(msg, parse_mode="Markdown", reply_markup=get_user_keyboard(user_id))
+                    await update.message.reply_text(msg, parse_mode="Markdown", reply_markup=main_reply_keyboard())
                     return
             elif symbol == "USD":
                 msg = (f"🇺🇸 *{fmt_toman(amount)} تومان*\n\n"
                        f"💵 معادل: `{amount / get_usd_to_toman():.2f}` دلار")
-                await update.message.reply_text(msg, parse_mode="Markdown", reply_markup=get_user_keyboard(user_id))
+                await update.message.reply_text(msg, parse_mode="Markdown", reply_markup=main_reply_keyboard())
                 return
             else:
                 usd_price = get_price_usd(symbol)
@@ -1193,7 +1165,7 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     msg = (f"{info['emoji']} *{fmt_toman(amount)} تومان*\n\n"
                            f"🔸 معادل: `{coin_amount:.6f}` {info['name']}\n"
                            f"_قیمت هر {symbol}: {fmt_toman(price_toman)} تومان_")
-                    await update.message.reply_text(msg, parse_mode="Markdown", reply_markup=get_user_keyboard(user_id))
+                    await update.message.reply_text(msg, parse_mode="Markdown", reply_markup=main_reply_keyboard())
                     return
         else:
             # مقدار ارز → تومان
@@ -1206,7 +1178,7 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     total = price * amount
                     msg = (f"{info['emoji']} *{amount:g} {unit} {info['name']}*\n\n"
                            f"🟢 معادل: `{fmt_toman(total)}` تومان")
-                    await update.message.reply_text(msg, parse_mode="Markdown", reply_markup=get_user_keyboard(user_id))
+                    await update.message.reply_text(msg, parse_mode="Markdown", reply_markup=main_reply_keyboard())
                     return
             else:
                 usd_price = get_price_usd(symbol)
@@ -1216,7 +1188,7 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     msg = (f"{info['emoji']} *{amount:g} {info['name']}*\n\n"
                            f"💵 معادل دلار: `{total_usd:,.2f}` USD\n"
                            f"🟢 معادل تومان: `{fmt_toman(total_toman)}` تومان")
-                    await update.message.reply_text(msg, parse_mode="Markdown", reply_markup=get_user_keyboard(user_id))
+                    await update.message.reply_text(msg, parse_mode="Markdown", reply_markup=main_reply_keyboard())
                     return
 
     # پیام خطا
@@ -1227,7 +1199,7 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• `500000 تومان طلا`\n"
         "• یا از دکمه «📊 ماشین حساب سود و ضرر» استفاده کنی",
         parse_mode="Markdown",
-        reply_markup=get_user_keyboard(user_id)
+        reply_markup=main_reply_keyboard()
     )
 
 
