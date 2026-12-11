@@ -702,7 +702,7 @@ def main_reply_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         rows,
         resize_keyboard=True,
-        is_persistent=True,
+        is_persistent=False,
         input_field_placeholder="ارز یا مبلغ مورد نظر را بنویسید..."
     )
 
