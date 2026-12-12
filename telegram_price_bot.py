@@ -1,5 +1,6 @@
 """ربات تلگرام قیمت لحظه‌ای - کافی نت خوشبخت"""
 import asyncio
+import io
 import logging
 import os
 import time
@@ -10,6 +11,7 @@ from telegram.error import BadRequest, Forbidden, RetryAfter
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, ContextTypes,
                           ConversationHandler, MessageHandler, filters)
 
+import analysis
 import prices
 from parsing import parse_asset, parse_price
 
@@ -153,7 +155,7 @@ HELP = f"""📖 *راهنما*
 `500000 تومان بیت‌کوین`
 `100000 تومان`
 
-پیام قیمت تا ۱۰ دقیقه خودکار آپدیت می‌شود.
+پیام قیمت تا ۱۰ دقیقه خودکار آپدیت می‌شود.\nبرای رمزارزها دکمه «📈 تحلیل کامل» تحلیل تکنیکال + نمودار می‌دهد.
 
 {FOOTER}"""
 
@@ -173,8 +175,11 @@ CANCEL_KEYBOARD = ReplyKeyboardMarkup([[KeyboardButton(BTN_CANCEL)]], resize_key
 
 
 def price_keyboard(symbol: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[InlineKeyboardButton("🔄 بروزرسانی", callback_data=f"refresh:{symbol}")],
-                                 [InlineKeyboardButton("🔙 بستن", callback_data="back_to_menu")]])
+    rows = [[InlineKeyboardButton("🔄 بروزرسانی", callback_data=f"refresh:{symbol}")]]
+    if symbol in prices.CRYPTO:
+        rows.append([InlineKeyboardButton("📈 تحلیل کامل", callback_data=f"analyze:{symbol}")])
+    rows.append([InlineKeyboardButton("🔙 بستن", callback_data="back_to_menu")])
+    return InlineKeyboardMarkup(rows)
 
 
 async def reply(update: Update, text: str, keyboard=None):
@@ -293,15 +298,40 @@ async def edit_price(bot, chat_id, message_id, symbol):
 async def on_button(update, context):
     query = update.callback_query
     chat_id = query.message.chat.id
-    if query.data == "back_to_menu":
+    data = query.data
+
+    if data == "back_to_menu":
         await query.answer()
         live_messages.pop(chat_id, None)
         await query.edit_message_text("از دکمه‌های پایین صفحه استفاده کنید.")
         return
-    symbol = query.data.split(":", 1)[1]
+
+    action, symbol = data.split(":", 1)
     if symbol not in ASSETS:
         await query.answer()
         return
+
+    if action == "analyze":
+        if symbol not in prices.CRYPTO:
+            await query.answer("تحلیل فقط برای رمزارزها فعال است", show_alert=True)
+            return
+        await query.answer("⏳ در حال آماده‌سازی تحلیل...")
+        emoji, name = ASSETS[symbol]
+        # متن تحلیل
+        text = await asyncio.to_thread(analysis.analysis_text, symbol, name, emoji)
+        await context.bot.send_message(chat_id, text, parse_mode="Markdown")
+        # نمودار
+        chart = await asyncio.to_thread(analysis.make_chart, symbol, name)
+        if chart:
+            from telegram import InputFile
+            await context.bot.send_photo(
+                chat_id,
+                photo=InputFile(io.BytesIO(chart), filename=f"{symbol}_chart.png"),
+                caption=f"📊 نمودار {name} ({symbol}/USDT)",
+            )
+        return
+
+    # refresh
     await query.answer("✅ بروز شد")
     live_messages[chat_id] = {"message_id": query.message.message_id, "symbol": symbol, "since": time.time()}
     await edit_price(context.bot, chat_id, query.message.message_id, symbol)
@@ -352,7 +382,7 @@ def build_app(token: str) -> Application:
     ))
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_command))
-    app.add_handler(CallbackQueryHandler(on_button, pattern=r"^(refresh:|back_to_menu$)"))
+    app.add_handler(CallbackQueryHandler(on_button, pattern=r"^(refresh:|analyze:|back_to_menu$)"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
     app.add_error_handler(on_error)
 
