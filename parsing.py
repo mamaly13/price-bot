@@ -14,7 +14,7 @@ _NAMES = {
     "ADA": "ada,cardano,کاردانو",
     "DOGE": "doge,دوج,دوج کوین,دوجکوین",
     "TRX": "trx,tron,ترون",
-    "TON": "ton,تون,تون کوین,تونکوین",
+    "TON": "ton,gram,تون,تون کوین,تونکوین,گرام کوین",
     "LTC": "ltc,litecoin,لایت کوین,لایتکوین",
     "USD": "usd,dollar,دلار,دلار آمریکا",
     "EUR": "eur,euro,یورو",

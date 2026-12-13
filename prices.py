@@ -100,7 +100,7 @@ def refresh_crypto():
         tickers = {t["instId"]: t for t in data}
         for symbol in CRYPTO:
             try:
-                t = tickers[f"{symbol}-USDT"]
+                t = tickers[dict(TON="GRAM").get(symbol, symbol) + "-USDT"]
                 last, opened = _num(t["last"]), _num(t["open24h"])
                 crypto[symbol] = {"usd": last, "change": (last - opened) / opened * 100, "at": time.time()}
                 missing.discard(symbol)

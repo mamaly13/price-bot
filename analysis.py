@@ -35,11 +35,11 @@ def candles(symbol, tf):
         return cached[1]
     try:
         data = prices._get("https://www.okx.com/api/v5/market/candles", params={
-            "instId": f"{symbol}-USDT", "bar": "1Dutc" if tf == "1D" else tf, "limit": 300}).json()["data"]
+            "instId": dict(TON="GRAM").get(symbol, symbol) + "-USDT", "bar": "1Dutc" if tf == "1D" else tf, "limit": 300}).json()["data"]
         rows = [(int(r[0]) / 1000, *map(float, r[1:6])) for r in reversed(data) if r[8] == "1"]
     except Exception as e:
         logger.warning("کندل OKX ناموفق: %s", e)
-        pair = {"BTC": "XBT", "DOGE": "XDG"}.get(symbol, symbol) + "USD"
+        pair = {"BTC": "XBT", "DOGE": "XDG", "TON": "GRAM"}.get(symbol, symbol) + "USD"
         result = prices._get("https://api.kraken.com/0/public/OHLC", params={
             "pair": pair, "interval": TIMEFRAMES[tf][1]}).json()["result"]
         data = next(v for k, v in result.items() if k != "last")
