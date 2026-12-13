@@ -30,6 +30,8 @@ market: dict = {}   # symbol -> {"toman", "at", "market_time"}
 crypto: dict = {}   # symbol -> {"usd", "change", "at"}
 trend6h: dict = {}  # symbol -> (درصد, زمان)
 fear_greed: dict = {}
+# قیمت تقریبی خرید هر استارز از مسیر وب/Fragment (دلار)
+STARS_USD = 0.015
 
 
 def _get(url, **kwargs):
@@ -145,6 +147,9 @@ def refresh_fear_greed():
 
 def unit_toman(symbol):
     """قیمت یک واحد به تومان، یا None."""
+    if symbol == "STARS":
+        usd = market.get("USD")
+        return STARS_USD * usd["toman"] if usd else None
     if symbol in CRYPTO:
         coin, usd = crypto.get(symbol), market.get("USD")
         return coin["usd"] * usd["toman"] if coin and usd else None

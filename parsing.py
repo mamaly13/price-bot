@@ -23,6 +23,7 @@ _NAMES = {
     "SEKKE_EMAM": "سکه امام,سکه امامی",
     "SEKKE_BAHAR": "سکه,سکه بهار,سکه تمام,بهار آزادی,سکه بهار آزادی,سکه تمام بهار آزادی",
     "SILVER": "silver,نقره,نقره 999",
+    "STARS": "stars,star,استارز,استارز تلگرام,ستاره,ستاره تلگرام,telegram stars",
 }
 ALIASES = {name: symbol for symbol, names in _NAMES.items() for name in names.split(",")}
 

@@ -16,6 +16,33 @@ import requests
 
 logger = logging.getLogger(__name__)
 
+# ---------- فونت فارسی نمودار ----------
+from pathlib import Path
+from matplotlib import font_manager
+
+def _setup_persian_font():
+    """اول B Nazanin، بعد Vazirmatn."""
+    base = Path(__file__).resolve().parent / "fonts"
+    candidates = [
+        base / "BNazanin.ttf",
+        base / "B-Nazanin.ttf",
+        base / "bnazanin.ttf",
+        base / "Vazirmatn-Regular.ttf",
+        Path("/usr/share/fonts/truetype/nazanin/BNazanin.ttf"),
+    ]
+    for path in candidates:
+        if path.is_file():
+            font_manager.fontManager.addfont(str(path))
+            name = font_manager.FontProperties(fname=str(path)).get_name()
+            plt.rcParams["font.family"] = name
+            plt.rcParams["axes.unicode_minus"] = False
+            logger.info("فونت نمودار: %s (%s)", name, path.name)
+            return name
+    logger.warning("فونت فارسی پیدا نشد؛ متن نمودار ممکن است مربع شود")
+    return None
+
+_PERSIAN_FONT = _setup_persian_font()
+
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 # کش کندل: (symbol, bar) -> (df, fetched_at)
 _candle_cache: dict[tuple[str, str], tuple[pd.DataFrame, float]] = {}
@@ -324,7 +351,14 @@ def make_chart(symbol: str, name: str) -> bytes | None:
     if resistance:
         ax.axhline(resistance, color="#ef5350", linestyle="--", linewidth=1, alpha=0.85, label=f"مقاومت {resistance:,.2f}")
 
-    ax.set_title(f"{name} ({symbol}/USDT) — تایم‌فریم ۴ ساعته", color="white", fontsize=13, pad=10)
+    fp = font_manager.FontProperties(fname=str(Path(__file__).resolve().parent / "fonts" / "Vazirmatn-Regular.ttf")) if (Path(__file__).resolve().parent / "fonts" / "Vazirmatn-Regular.ttf").is_file() else None
+    # prefer B Nazanin if present
+    for bn in ("BNazanin.ttf", "B-Nazanin.ttf", "bnazanin.ttf"):
+        bp = Path(__file__).resolve().parent / "fonts" / bn
+        if bp.is_file():
+            fp = font_manager.FontProperties(fname=str(bp))
+            break
+    ax.set_title(f"{name} ({symbol}/USDT) — تایم‌فریم ۴ ساعته", color="white", fontsize=13, pad=10, fontproperties=fp)
     ax.tick_params(colors="#b0b0b0", labelsize=8)
     ax.spines["bottom"].set_color("#444")
     ax.spines["top"].set_color("#444")
@@ -333,7 +367,10 @@ def make_chart(symbol: str, name: str) -> bytes | None:
     ax.yaxis.label.set_color("#b0b0b0")
     ax.xaxis.set_major_formatter(mdates.DateFormatter("%m/%d %H:%M"))
     fig.autofmt_xdate(rotation=25)
-    ax.legend(loc="upper left", fontsize=8, facecolor="#2a2a3c", edgecolor="#444", labelcolor="white")
+    leg = ax.legend(loc="upper left", fontsize=8, facecolor="#2a2a3c", edgecolor="#444", labelcolor="white", prop=fp)
+    if fp:
+        for t in leg.get_texts():
+            t.set_fontproperties(fp)
     ax.grid(True, alpha=0.15, color="white")
 
     buf = io.BytesIO()

@@ -37,7 +37,7 @@ ASSETS = {  # نماد: (ایموجی, نام)
     "USD": ("🇺🇸", "دلار آمریکا"), "EUR": ("🇪🇺", "یورو"),
     "GOLD24": ("🥇", "طلای ۲۴ عیار"), "GOLD18": ("🏅", "طلای ۱۸ عیار"),
     "SEKKE_EMAM": ("🪙", "سکه امام"), "SEKKE_BAHAR": ("🪙", "سکه تمام بهار آزادی"),
-    "SILVER": ("🥈", "نقره"), "FEAR_GREED": ("🧠", "شاخص ترس و طمع"),
+    "SILVER": ("🥈", "نقره"), "STARS": ("⭐", "استارز تلگرام"), "FEAR_GREED": ("🧠", "شاخص ترس و طمع"),
 }
 UNITS = {"GOLD24": "گرم", "GOLD18": "گرم", "SILVER": "گرم", "SEKKE_EMAM": "عدد", "SEKKE_BAHAR": "عدد"}
 
@@ -106,7 +106,19 @@ def price_text(symbol: str) -> str:
     if toman is None:
         return f"{title}\n\n❌ قیمت فعلاً در دسترس نیست. چند لحظه بعد دوباره امتحان کنید.\n\n{FOOTER}"
 
-    if symbol in prices.CRYPTO:
+    if symbol == "STARS":
+        usd_rate = prices.market.get("USD")
+        usd_price = prices.STARS_USD
+        body = (f"💵 هر استارز (وب/Fragment): `{usd_price:.4f}` USD\n"
+                f"🟢 هر استارز: `{fmt(toman)}` تومان")
+        if usd_rate:
+            body += f"{stale(usd_rate)}"
+        body += ("\n\n📦 مثال:\n"
+                 f"• ۱۰۰ استارز ≈ `{fmt(100 * toman)}` تومان\n"
+                 f"• ۵۰۰ استارز ≈ `{fmt(500 * toman)}` تومان\n"
+                 f"• ۱۰۰۰ استارز ≈ `{fmt(1000 * toman)}` تومان\n\n"
+                 "_نرخ تقریبی خرید از مسیر وب است؛ قیمت اپ ممکن است بیشتر باشد._")
+    elif symbol in prices.CRYPTO:
         coin, usd = prices.crypto[symbol], prices.market["USD"]
         older = min(coin, usd, key=lambda i: i["at"])
         body = (f"💵 به دلار: `{fmt(coin['usd'])}` USD\n"
