@@ -3,10 +3,6 @@ services:
     build: .
     env_file: .env
     restart: unless-stopped
-    environment:
-      DB_PATH: /data/alerts.db
-    volumes:
-      - ./data:/data
     logging:
       options:
         max-size: "10m"
