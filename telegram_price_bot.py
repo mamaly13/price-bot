@@ -1,19 +1,19 @@
 """ربات تلگرام قیمت لحظه‌ای - کافی نت خوشبخت"""
 import asyncio
-import io
 import logging
 import os
 import time
 from datetime import datetime, timedelta, timezone
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup, Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, KeyboardButton, ReplyKeyboardMarkup, Update
 from telegram.error import BadRequest, Forbidden, RetryAfter
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, ContextTypes,
                           ConversationHandler, MessageHandler, filters)
 
+import alerts
 import analysis
 import prices
-from parsing import parse_asset, parse_price
+from parsing import ALIASES, normalize, parse_asset, parse_price
 
 logging.basicConfig(format="%(asctime)s %(name)s %(levelname)s %(message)s", level=logging.INFO)
 # httpx آدرس کامل درخواست (شامل توکن ربات) را لاگ می‌کند
@@ -25,7 +25,8 @@ TEHRAN = timezone(timedelta(hours=3, minutes=30))
 LIVE_INTERVAL = 30       # آپدیت خودکار پیام باز (ثانیه)
 LIVE_DURATION = 600      # مدت آپدیت خودکار
 STALE_AFTER = 180
-WAITING_ASSET, WAITING_TARGET = range(2)
+WAITING_ASSET, WAITING_TARGET, WAITING_ALERT = range(3)
+last_analysis: dict = {}  # محدودیت درخواست هر کاربر
 live_messages: dict = {}  # chat_id -> {message_id, symbol, since}
 
 ASSETS = {  # نماد: (ایموجی, نام)
@@ -39,14 +40,15 @@ ASSETS = {  # نماد: (ایموجی, نام)
     "SEKKE_EMAM": ("🪙", "سکه امام"), "SEKKE_BAHAR": ("🪙", "سکه تمام بهار آزادی"),
     "SILVER": ("🥈", "نقره"), "STARS": ("⭐", "استارز تلگرام"), "FEAR_GREED": ("🧠", "شاخص ترس و طمع"),
 }
-UNITS = {"GOLD24": "گرم", "GOLD18": "گرم", "SILVER": "گرم", "SEKKE_EMAM": "عدد", "SEKKE_BAHAR": "عدد"}
+UNITS = {"GOLD24": "گرم", "GOLD18": "گرم", "SILVER": "گرم", "SEKKE_EMAM": "عدد", "SEKKE_BAHAR": "عدد", "STARS": "عدد"}
 
 BTN_PROFIT = "📊 ماشین حساب سود و ضرر"
 BTN_CANCEL = "❌ انصراف"
 BTN_ADDRESS, BTN_HELP, BTN_HOME = "📍 آدرس", "📖 راهنما", "🏠 منوی اصلی"
 BUTTONS = {f"{emoji} {name}": symbol for symbol, (emoji, name) in ASSETS.items()}
 BUTTONS["🥈 نقره ۹۹۹"] = "SILVER"  # کیبورد قدیمیِ کاربران
-MENU_TEXTS = [*BUTTONS, BTN_ADDRESS, BTN_HELP, BTN_HOME]
+BTN_ALERT, BTN_LIST, BTN_SUMMARY = "🔔 هشدار قیمت", "📝 هشدارهای من", "📋 خلاصه بازار"
+MENU_TEXTS = [*BUTTONS, BTN_ADDRESS, BTN_HELP, BTN_HOME, BTN_LIST, BTN_SUMMARY]
 
 
 # ---------- متن‌ها ----------
@@ -82,19 +84,6 @@ def fear_greed_text() -> str:
     return ""
 
 
-def trend_text(symbol: str, change: float) -> str:
-    lines = [f"روند ۲۴ ساعته: {signed(change)}"]
-    score = (change >= 1) - (change <= -1)
-    short = prices.trend6h.get(symbol)
-    if short and time.time() - short[1] < 1800:
-        lines.append(f"روند ۶ ساعته: {signed(short[0])}")
-        score += (short[0] >= 0.5) - (short[0] <= -0.5)
-    verdict = "تمایل صعودی" if score > 0 else "تمایل نزولی" if score < 0 else "خنثی"
-    lines.append(f"جمع‌بندی: *{verdict}*")
-    lines.append("_⚠️ این حدس است، نه توصیه مالی_")
-    return "\n".join(lines)
-
-
 def price_text(symbol: str) -> str:
     emoji, name = ASSETS[symbol]
     title = f"{emoji} *{name}*"
@@ -107,23 +96,16 @@ def price_text(symbol: str) -> str:
         return f"{title}\n\n❌ قیمت فعلاً در دسترس نیست. چند لحظه بعد دوباره امتحان کنید.\n\n{FOOTER}"
 
     if symbol == "STARS":
-        usd_rate = prices.market.get("USD")
-        usd_price = prices.STARS_USD
-        body = (f"💵 هر استارز (وب/Fragment): `{usd_price:.4f}` USD\n"
-                f"🟢 هر استارز: `{fmt(toman)}` تومان")
-        if usd_rate:
-            body += f"{stale(usd_rate)}"
-        body += ("\n\n📦 مثال:\n"
-                 f"• ۱۰۰ استارز ≈ `{fmt(100 * toman)}` تومان\n"
-                 f"• ۵۰۰ استارز ≈ `{fmt(500 * toman)}` تومان\n"
-                 f"• ۱۰۰۰ استارز ≈ `{fmt(1000 * toman)}` تومان\n\n"
-                 "_نرخ تقریبی خرید از مسیر وب است؛ قیمت اپ ممکن است بیشتر باشد._")
+        usd = prices.market["USD"]
+        examples = "\n".join(f"• {n} استارز ≈ `{fmt(n * toman)}` تومان" for n in (100, 500, 1000))
+        body = (f"💵 هر استارز: `{prices.STARS_USD}` USD\n🟢 هر استارز: `{fmt(toman)}` تومان{stale(usd)}\n\n"
+                f"📦 مثال:\n{examples}\n\n_نرخ تقریبی خرید از مسیر وب است؛ قیمت اپ ممکن است بیشتر باشد._")
     elif symbol in prices.CRYPTO:
         coin, usd = prices.crypto[symbol], prices.market["USD"]
         older = min(coin, usd, key=lambda i: i["at"])
         body = (f"💵 به دلار: `{fmt(coin['usd'])}` USD\n"
                 f"🟢 به تومان: `{fmt(toman)}` تومان{stale(older)}\n\n"
-                f"📊 *تحلیل روند:*\n{trend_text(symbol, coin['change'])}")
+                f"تغییر ۲۴ ساعته: {signed(coin['change'])}")
         if fear_greed_text():
             body += f"\n\nترس و طمع: {fear_greed_text()}"
     else:
@@ -167,7 +149,10 @@ HELP = f"""📖 *راهنما*
 `500000 تومان بیت‌کوین`
 `100000 تومان`
 
-پیام قیمت تا ۱۰ دقیقه خودکار آپدیت می‌شود.\nبرای رمزارزها دکمه «📈 تحلیل کامل» تحلیل تکنیکال + نمودار می‌دهد.
+📈 *تحلیل و نمودار:* قیمت یک رمزارز را باز کنید و «تحلیل و نمودار» را بزنید.
+🔔 *هشدار قیمت:* وقتی قیمت به هدف برسد پیام می‌گیرید.
+
+پیام قیمت تا ۱۰ دقیقه خودکار آپدیت می‌شود.
 
 {FOOTER}"""
 
@@ -176,7 +161,7 @@ HELP = f"""📖 *راهنما*
 
 def main_keyboard() -> ReplyKeyboardMarkup:
     names = [f"{e} {n}" for e, n in ASSETS.values()]
-    rows = [[BTN_PROFIT]]
+    rows = [[BTN_PROFIT], [BTN_ALERT, BTN_LIST], [BTN_SUMMARY]]
     rows += [names[i:i + 2] for i in range(0, len(names), 2)]
     rows += [[BTN_ADDRESS, BTN_HELP], [BTN_HOME]]
     return ReplyKeyboardMarkup(rows, resize_keyboard=True,
@@ -189,7 +174,7 @@ CANCEL_KEYBOARD = ReplyKeyboardMarkup([[KeyboardButton(BTN_CANCEL)]], resize_key
 def price_keyboard(symbol: str) -> InlineKeyboardMarkup:
     rows = [[InlineKeyboardButton("🔄 بروزرسانی", callback_data=f"refresh:{symbol}")]]
     if symbol in prices.CRYPTO:
-        rows.append([InlineKeyboardButton("📈 تحلیل کامل", callback_data=f"analyze:{symbol}")])
+        rows.append([InlineKeyboardButton("📈 تحلیل و نمودار", callback_data=f"an:{symbol}:4H")])
     rows.append([InlineKeyboardButton("🔙 بستن", callback_data="back_to_menu")])
     return InlineKeyboardMarkup(rows)
 
@@ -265,6 +250,131 @@ async def profit_leave(update, context):
     return ConversationHandler.END
 
 
+# ---------- هشدار قیمت ----------
+
+def alert_value(symbol, unit):
+    """قیمت تازه برای بررسی هشدار؛ داده قدیمی = None."""
+    source = "USD" if symbol == "STARS" else symbol
+    items = [prices.crypto.get(symbol)] if symbol in prices.CRYPTO else [prices.market.get(source)]
+    if symbol in prices.CRYPTO and unit == "toman":
+        items.append(prices.market.get("USD"))
+    if any(not i or time.time() - i["at"] > STALE_AFTER for i in items):
+        return None
+    return items[0]["usd"] if unit == "usd" else prices.unit_toman(symbol)
+
+
+def parse_alert(text):
+    """«بیت‌کوین 70000 دلار» یا «طلای 18 30 میلیون» ← (نماد, هدف, واحد)."""
+    words = normalize(text).split()
+    for i in range(len(words) - 1, 0, -1):
+        symbol = ALIASES.get(" ".join(words[:i]))
+        price = parse_price(" ".join(words[i:]))
+        if symbol and price:
+            target, unit = price
+            if unit == "usd" and symbol not in prices.CRYPTO:
+                return None
+            return symbol, target, unit
+    return None
+
+
+def unit_name(unit):
+    return "دلار" if unit == "usd" else "تومان"
+
+
+async def alert_start(update, context):
+    await reply(update, "🔔 دارایی و قیمت هدف را بنویسید:\n`بیت‌کوین 70000 دلار`\n`دلار 300 هزار`\n"
+                        "`طلای 18 30 میلیون`", CANCEL_KEYBOARD)
+    return WAITING_ALERT
+
+
+async def alert_save(update, context):
+    parsed = parse_alert(update.message.text)
+    if not parsed:
+        await reply(update, "متوجه نشدم 😕 مثال: `بیت‌کوین 70000 دلار`", CANCEL_KEYBOARD)
+        return WAITING_ALERT
+    symbol, target, unit = parsed
+    current = alert_value(symbol, unit)
+    if current is None:
+        await reply(update, "❌ قیمت فعلی در دسترس نیست. بعداً امتحان کنید.")
+    elif not alerts.add(update.effective_chat.id, symbol, target, unit, target > current):
+        await reply(update, f"حداکثر {alerts.LIMIT} هشدار می‌توانید داشته باشید.")
+    else:
+        await reply(update, f"✅ وقتی {ASSETS[symbol][1]} به `{fmt(target)}` {unit_name(unit)} برسد خبر می‌دهم.\n"
+                            f"قیمت فعلی: `{fmt(current)}`")
+    return ConversationHandler.END
+
+
+async def alert_list(update, context):
+    rows = alerts.of(update.effective_chat.id)
+    if not rows:
+        await reply(update, "هشدار فعالی ندارید.")
+        return
+    buttons = [[InlineKeyboardButton(f"❌ {ASSETS[s][1]} — {fmt(t)} {unit_name(u)}", callback_data=f"del:{i}")]
+               for i, s, t, u in rows]
+    await reply(update, "برای حذف، روی هشدار بزنید:", InlineKeyboardMarkup(buttons))
+
+
+async def alert_job(context):
+    for alert_id, chat, symbol, target, unit, above in alerts.every():
+        current = alert_value(symbol, unit)
+        if current is None or not (current >= target if above else current <= target):
+            continue
+        try:
+            await context.bot.send_message(
+                chat, f"🔔 {ASSETS[symbol][1]} به هدف رسید!\nقیمت: {fmt(current)} {unit_name(unit)}")
+        except Forbidden:
+            pass
+        except Exception as e:
+            logger.warning("ارسال هشدار ناموفق: %s", e)
+            continue
+        alerts.delete(alert_id, chat)
+
+
+# ---------- تحلیل ----------
+
+async def show_analysis(update, context):
+    query = update.callback_query
+    # دکمه‌های قدیمی: analyze:BTC
+    _, symbol, tf = (query.data + ":4H").split(":")[:3]
+    if symbol not in prices.CRYPTO or tf not in analysis.TIMEFRAMES:
+        await query.answer()
+        return
+    user = query.from_user.id
+    if time.time() - last_analysis.get(user, 0) < 4:
+        await query.answer("چند ثانیه صبر کنید")
+        return
+    last_analysis[user] = time.time()
+    await query.answer("⏳ در حال تحلیل...")
+    try:
+        image, text = await asyncio.to_thread(analysis.report, symbol, tf)
+    except Exception as e:
+        logger.warning("تحلیل ناموفق: %s", e)
+        await query.message.reply_text("❌ داده تحلیل در دسترس نیست. بعداً امتحان کنید.")
+        return
+    keyboard = InlineKeyboardMarkup([[InlineKeyboardButton(label, callback_data=f"an:{symbol}:{key}")
+                                      for key, (label, _) in analysis.TIMEFRAMES.items()]])
+    if query.message.photo:
+        try:
+            await query.edit_message_media(InputMediaPhoto(image, caption=text, parse_mode="Markdown"),
+                                           reply_markup=keyboard)
+        except BadRequest as e:
+            if "not modified" not in str(e):
+                raise
+    else:
+        await query.message.reply_photo(image, caption=text, parse_mode="Markdown", reply_markup=keyboard)
+
+
+def summary_text():
+    lines = ["📋 *خلاصه بازار*", ""]
+    for symbol in ("USD", "EUR", "GOLD18", "SEKKE_EMAM", "SILVER", "STARS", "BTC", "ETH", "TON"):
+        value = prices.unit_toman(symbol)
+        if value:
+            item = prices.crypto[symbol] if symbol in prices.CRYPTO else prices.market["USD" if symbol == "STARS" else symbol]
+            mark = " ⚠️ قدیمی" if time.time() - item["at"] > STALE_AFTER else ""
+            lines.append(f"{ASSETS[symbol][0]} {ASSETS[symbol][1]}: `{fmt(value)}` تومان{mark}")
+    return "\n".join([*lines, "", now_line(), "", FOOTER])
+
+
 # ---------- هندلرهای اصلی ----------
 
 async def start(update, context):
@@ -284,6 +394,10 @@ async def text_handler(update, context):
         sent = await update.message.reply_text(price_text(symbol), parse_mode="Markdown",
                                                reply_markup=price_keyboard(symbol))
         live_messages[sent.chat_id] = {"message_id": sent.message_id, "symbol": symbol, "since": time.time()}
+    elif text == BTN_SUMMARY:
+        await reply(update, summary_text())
+    elif text == BTN_LIST:
+        await alert_list(update, context)
     elif text == BTN_HELP:
         await reply(update, HELP)
     elif text == BTN_HOME:
@@ -310,40 +424,20 @@ async def edit_price(bot, chat_id, message_id, symbol):
 async def on_button(update, context):
     query = update.callback_query
     chat_id = query.message.chat.id
-    data = query.data
-
-    if data == "back_to_menu":
+    if query.data.startswith("del:"):
+        alerts.delete(int(query.data[4:]), chat_id)
+        await query.answer("حذف شد")
+        await query.edit_message_text("✅ هشدار حذف شد.")
+        return
+    if query.data == "back_to_menu":
         await query.answer()
         live_messages.pop(chat_id, None)
         await query.edit_message_text("از دکمه‌های پایین صفحه استفاده کنید.")
         return
-
-    action, symbol = data.split(":", 1)
+    symbol = query.data.split(":", 1)[1]
     if symbol not in ASSETS:
         await query.answer()
         return
-
-    if action == "analyze":
-        if symbol not in prices.CRYPTO:
-            await query.answer("تحلیل فقط برای رمزارزها فعال است", show_alert=True)
-            return
-        await query.answer("⏳ در حال آماده‌سازی تحلیل...")
-        emoji, name = ASSETS[symbol]
-        # متن تحلیل
-        text = await asyncio.to_thread(analysis.analysis_text, symbol, name, emoji)
-        await context.bot.send_message(chat_id, text, parse_mode="Markdown")
-        # نمودار
-        chart = await asyncio.to_thread(analysis.make_chart, symbol, name)
-        if chart:
-            from telegram import InputFile
-            await context.bot.send_photo(
-                chat_id,
-                photo=InputFile(io.BytesIO(chart), filename=f"{symbol}_chart.png"),
-                caption=f"📊 نمودار {name} ({symbol}/USDT)",
-            )
-        return
-
-    # refresh
     await query.answer("✅ بروز شد")
     live_messages[chat_id] = {"message_id": query.message.message_id, "symbol": symbol, "since": time.time()}
     await edit_price(context.bot, chat_id, query.message.message_id, symbol)
@@ -377,16 +471,20 @@ def build_app(token: str) -> Application:
     proxy = os.environ.get("TELEGRAM_PROXY")
     if proxy:
         builder = builder.proxy(proxy).get_updates_proxy(proxy)
+    alerts.init()
     app = builder.build()
 
     menu = filters.Text(MENU_TEXTS)
     cancel = filters.Text([BTN_CANCEL, "انصراف"])
     profit = filters.Text([BTN_PROFIT])
-    typed = filters.TEXT & ~filters.COMMAND & ~menu & ~cancel & ~profit
+    alert = filters.Text([BTN_ALERT])
+    typed = filters.TEXT & ~filters.COMMAND & ~menu & ~cancel & ~profit & ~alert
     app.add_handler(ConversationHandler(
-        entry_points=[MessageHandler(profit, profit_start), CommandHandler("profit", profit_start)],
+        entry_points=[MessageHandler(profit, profit_start), CommandHandler("profit", profit_start),
+                      MessageHandler(alert, alert_start)],
         states={WAITING_ASSET: [MessageHandler(typed, profit_asset)],
-                WAITING_TARGET: [MessageHandler(typed, profit_target)]},
+                WAITING_TARGET: [MessageHandler(typed, profit_target)],
+                WAITING_ALERT: [MessageHandler(typed, alert_save)]},
         fallbacks=[MessageHandler(cancel, profit_cancel), CommandHandler("cancel", profit_cancel),
                    MessageHandler(menu, profit_leave), CommandHandler("start", start),
                    CommandHandler("help", help_command)],
@@ -394,14 +492,16 @@ def build_app(token: str) -> Application:
     ))
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_command))
-    app.add_handler(CallbackQueryHandler(on_button, pattern=r"^(refresh:|analyze:|back_to_menu$)"))
+    app.add_handler(CallbackQueryHandler(on_button, pattern=r"^(refresh:|del:|back_to_menu$)"))
+    app.add_handler(CallbackQueryHandler(show_analysis, pattern=r"^(an|analyze):"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
     app.add_error_handler(on_error)
 
     for func, interval in ((prices.refresh_market, 20), (prices.refresh_crypto, 10),
-                           (prices.refresh_trends, 300), (prices.refresh_fear_greed, 3600)):
+                           (prices.refresh_fear_greed, 3600)):
         app.job_queue.run_repeating(refresh_job, interval=interval, first=1, data=func, name=func.__name__)
     app.job_queue.run_repeating(live_update_job, interval=LIVE_INTERVAL, first=LIVE_INTERVAL)
+    app.job_queue.run_repeating(alert_job, interval=20, first=15)
     return app
 
 

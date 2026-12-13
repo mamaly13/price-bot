@@ -1,380 +1,178 @@
-"""تحلیل تکنیکال حرفه‌ای + تولید نمودار کندلی برای رمزارزها."""
-from __future__ import annotations
-
+"""تحلیل تکنیکال و رسم نمودار رمزارزها."""
 import io
 import logging
+import threading
 import time
-from dataclasses import dataclass
+from pathlib import Path
 
 import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-import matplotlib.dates as mdates
-import numpy as np
-import pandas as pd
-import requests
+from matplotlib import font_manager
+from matplotlib.figure import Figure
+
+import prices
 
 logger = logging.getLogger(__name__)
+TIMEFRAMES = {"1H": ("۱ ساعته", 60), "4H": ("۴ ساعته", 240), "1D": ("روزانه", 1440)}
+_cache: dict = {}
+_lock = threading.Lock()  # رسم هم‌زمان در matplotlib امن نیست
 
-# ---------- فونت فارسی نمودار ----------
-from pathlib import Path
-from matplotlib import font_manager
+# فونت: اول B Nazanin (اگر در پوشه fonts باشد)، بعد Vazirmatn
+for _name in ("BNazanin.ttf", "B-Nazanin.ttf", "bnazanin.ttf", "Vazirmatn-Regular.ttf"):
+    _path = Path(__file__).resolve().parent / "fonts" / _name
+    if _path.is_file():
+        font_manager.fontManager.addfont(str(_path))
+        matplotlib.rcParams["font.family"] = [font_manager.FontProperties(fname=str(_path)).get_name(), "DejaVu Sans"]
+        matplotlib.rcParams["axes.unicode_minus"] = False
+        break
 
-def _setup_persian_font():
-    """اول B Nazanin، بعد Vazirmatn."""
-    base = Path(__file__).resolve().parent / "fonts"
-    candidates = [
-        base / "BNazanin.ttf",
-        base / "B-Nazanin.ttf",
-        base / "bnazanin.ttf",
-        base / "Vazirmatn-Regular.ttf",
-        Path("/usr/share/fonts/truetype/nazanin/BNazanin.ttf"),
-    ]
-    for path in candidates:
-        if path.is_file():
-            font_manager.fontManager.addfont(str(path))
-            name = font_manager.FontProperties(fname=str(path)).get_name()
-            plt.rcParams["font.family"] = name
-            plt.rcParams["axes.unicode_minus"] = False
-            logger.info("فونت نمودار: %s (%s)", name, path.name)
-            return name
-    logger.warning("فونت فارسی پیدا نشد؛ متن نمودار ممکن است مربع شود")
-    return None
-
-_PERSIAN_FONT = _setup_persian_font()
-
-HEADERS = {"User-Agent": "Mozilla/5.0"}
-# کش کندل: (symbol, bar) -> (df, fetched_at)
-_candle_cache: dict[tuple[str, str], tuple[pd.DataFrame, float]] = {}
-CACHE_TTL = 120  # ثانیه
+BACKGROUND = "#1e1e2e"
 
 
-@dataclass
-class Signal:
-    name: str
-    bullish: bool | None  # True صعودی، False نزولی، None خنثی
-    detail: str
-
-
-def _okx_candles(symbol: str, bar: str, limit: int = 120) -> pd.DataFrame | None:
-    """دریافت کندل از OKX. bar: 1H, 4H, 1D"""
-    key = (symbol, bar)
-    now = time.time()
-    if key in _candle_cache:
-        df, ts = _candle_cache[key]
-        if now - ts < CACHE_TTL:
-            return df.copy()
-
-    inst = f"{symbol}-USDT"
+def candles(symbol, tf):
+    """کندل‌های بسته‌شده، قدیم به جدید: (زمان, open, high, low, close, volume)."""
+    cached = _cache.get((symbol, tf))
+    if cached and time.time() - cached[0] < 60:
+        return cached[1]
     try:
-        r = requests.get(
-            "https://www.okx.com/api/v5/market/candles",
-            params={"instId": inst, "bar": bar, "limit": str(limit)},
-            headers=HEADERS,
-            timeout=10,
-        )
-        r.raise_for_status()
-        rows = r.json().get("data") or []
-        if len(rows) < 30:
-            return None
-        # OKX: [ts, o, h, l, c, vol, volCcy, volCcyQuote, confirm] از جدید به قدیم
-        data = []
-        for row in reversed(rows):
-            data.append({
-                "ts": pd.to_datetime(int(row[0]), unit="ms"),
-                "open": float(row[1]),
-                "high": float(row[2]),
-                "low": float(row[3]),
-                "close": float(row[4]),
-                "volume": float(row[5]),
-            })
-        df = pd.DataFrame(data).set_index("ts")
-        _candle_cache[key] = (df, now)
-        return df.copy()
+        data = prices._get("https://www.okx.com/api/v5/market/candles", params={
+            "instId": f"{symbol}-USDT", "bar": "1Dutc" if tf == "1D" else tf, "limit": 300}).json()["data"]
+        rows = [(int(r[0]) / 1000, *map(float, r[1:6])) for r in reversed(data) if r[8] == "1"]
     except Exception as e:
-        logger.warning("کندل %s %s دریافت نشد: %s", symbol, bar, e)
-        return None
+        logger.warning("کندل OKX ناموفق: %s", e)
+        pair = {"BTC": "XBT", "DOGE": "XDG"}.get(symbol, symbol) + "USD"
+        result = prices._get("https://api.kraken.com/0/public/OHLC", params={
+            "pair": pair, "interval": TIMEFRAMES[tf][1]}).json()["result"]
+        data = next(v for k, v in result.items() if k != "last")
+        # آخرین ردیف Kraken کندل باز است
+        rows = [(float(r[0]), *map(float, r[1:5]), float(r[6])) for r in data[:-1]][-300:]
+    if len(rows) < 60:
+        raise ValueError("داده کافی نیست")
+    _cache[(symbol, tf)] = (time.time(), rows)
+    return rows
 
 
-# ---------- اندیکاتورها ----------
-
-def ema(series: pd.Series, span: int) -> pd.Series:
-    return series.ewm(span=span, adjust=False).mean()
-
-
-def rsi(close: pd.Series, period: int = 14) -> pd.Series:
-    delta = close.diff()
-    gain = delta.clip(lower=0)
-    loss = -delta.clip(upper=0)
-    avg_gain = gain.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
-    avg_loss = loss.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
-    rs = avg_gain / avg_loss.replace(0, np.nan)
-    return 100 - (100 / (1 + rs))
+def ema(values, n):
+    out, k = [values[0]], 2 / (n + 1)
+    for v in values[1:]:
+        out.append(out[-1] + k * (v - out[-1]))
+    return out
 
 
-def macd(close: pd.Series, fast=12, slow=26, signal=9):
-    line = ema(close, fast) - ema(close, slow)
-    sig = ema(line, signal)
-    hist = line - sig
-    return line, sig, hist
+def rsi(closes, n=14):
+    """RSI با هموارسازی Wilder."""
+    diffs = [b - a for a, b in zip(closes, closes[1:])]
+    up = sum(max(d, 0) for d in diffs[:n]) / n
+    down = sum(max(-d, 0) for d in diffs[:n]) / n
+    for d in diffs[n:]:
+        up = (up * (n - 1) + max(d, 0)) / n
+        down = (down * (n - 1) + max(-d, 0)) / n
+    if down == 0:
+        return 100.0 if up else 50.0
+    return 100 - 100 / (1 + up / down)
 
 
-def atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
-    high, low, close = df["high"], df["low"], df["close"]
-    prev_close = close.shift(1)
-    tr = pd.concat([
-        high - low,
-        (high - prev_close).abs(),
-        (low - prev_close).abs(),
-    ], axis=1).max(axis=1)
-    return tr.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
+def levels(rows, window=3):
+    """نزدیک‌ترین حمایت و مقاومت از قله‌ها و دره‌های ۱۲۰ کندل آخر."""
+    part, price = rows[-120:], rows[-1][4]
+    highs, lows = [], []
+    for i in range(window, len(part) - window):
+        near = part[i - window:i + window + 1]
+        if part[i][2] == max(r[2] for r in near):
+            highs.append(part[i][2])
+        if part[i][3] == min(r[3] for r in near):
+            lows.append(part[i][3])
+    pivots = highs + lows  # سطح شکسته‌شده نقشش عوض می‌شود
+    return (max((p for p in pivots if p < price), default=None),
+            min((p for p in pivots if p > price), default=None))
 
 
-def find_levels(df: pd.DataFrame, lookback: int = 40) -> tuple[float | None, float | None]:
-    """نزدیک‌ترین حمایت و مقاومت از سقف/کف‌های محلی."""
-    if len(df) < lookback + 5:
-        return None, None
-    window = df.iloc[-lookback:]
-    # سقف‌ها و کف‌های ساده
-    highs = window["high"].values
-    lows = window["low"].values
-    close = float(window["close"].iloc[-1])
-
-    resistance_candidates = []
-    support_candidates = []
-    for i in range(2, len(window) - 2):
-        if highs[i] >= highs[i - 1] and highs[i] >= highs[i - 2] and highs[i] >= highs[i + 1] and highs[i] >= highs[i + 2]:
-            if highs[i] > close:
-                resistance_candidates.append(highs[i])
-        if lows[i] <= lows[i - 1] and lows[i] <= lows[i - 2] and lows[i] <= lows[i + 1] and lows[i] <= lows[i + 2]:
-            if lows[i] < close:
-                support_candidates.append(lows[i])
-
-    resistance = min(resistance_candidates) if resistance_candidates else None
-    support = max(support_candidates) if support_candidates else None
-    return support, resistance
-
-
-# ---------- تحلیل یک تایم‌فریم ----------
-
-def analyze_tf(df: pd.DataFrame, label: str) -> list[Signal]:
-    signals: list[Signal] = []
-    close = df["close"]
-    last = float(close.iloc[-1])
-
-    # EMA
-    e20 = ema(close, 20)
-    e50 = ema(close, 50)
-    e200 = ema(close, 200) if len(close) >= 200 else None
-    last_e20, last_e50 = float(e20.iloc[-1]), float(e50.iloc[-1])
-
-    if last > last_e20 > last_e50:
-        signals.append(Signal("EMA", True, f"قیمت بالای EMA20 و EMA50 ({label})"))
-    elif last < last_e20 < last_e50:
-        signals.append(Signal("EMA", False, f"قیمت زیر EMA20 و EMA50 ({label})"))
-    else:
-        signals.append(Signal("EMA", None, f"EMAها در هم پیچیده ({label})"))
-
-    if e200 is not None:
-        last_e200 = float(e200.iloc[-1])
-        if last > last_e200:
-            signals.append(Signal("EMA200", True, f"قیمت بالای EMA200 — روند بلندمدت صعودی ({label})"))
-        else:
-            signals.append(Signal("EMA200", False, f"قیمت زیر EMA200 — روند بلندمدت نزولی ({label})"))
-
-    # RSI
-    r = rsi(close)
-    last_rsi = float(r.iloc[-1])
-    if last_rsi >= 70:
-        signals.append(Signal("RSI", False, f"RSI={last_rsi:.0f} اشباع خرید ({label})"))
-    elif last_rsi <= 30:
-        signals.append(Signal("RSI", True, f"RSI={last_rsi:.0f} اشباع فروش ({label})"))
-    elif last_rsi >= 55:
-        signals.append(Signal("RSI", True, f"RSI={last_rsi:.0f} مومنتوم صعودی ({label})"))
-    elif last_rsi <= 45:
-        signals.append(Signal("RSI", False, f"RSI={last_rsi:.0f} مومنتوم نزولی ({label})"))
-    else:
-        signals.append(Signal("RSI", None, f"RSI={last_rsi:.0f} خنثی ({label})"))
-
-    # MACD
-    macd_line, signal_line, hist = macd(close)
-    h0, h1 = float(hist.iloc[-1]), float(hist.iloc[-2])
-    if h0 > 0 and h0 > h1:
-        signals.append(Signal("MACD", True, f"MACD صعودی و در حال تقویت ({label})"))
-    elif h0 < 0 and h0 < h1:
-        signals.append(Signal("MACD", False, f"MACD نزولی و در حال تضعیف ({label})"))
-    elif h0 > 0:
-        signals.append(Signal("MACD", True, f"MACD بالای صفر ({label})"))
-    elif h0 < 0:
-        signals.append(Signal("MACD", False, f"MACD زیر صفر ({label})"))
-    else:
-        signals.append(Signal("MACD", None, f"MACD خنثی ({label})"))
-
-    # حجم
-    vol = df["volume"]
-    vol_ma = vol.rolling(20).mean()
-    last_vol, last_vol_ma = float(vol.iloc[-1]), float(vol_ma.iloc[-1])
-    if last_vol_ma > 0:
-        ratio = last_vol / last_vol_ma
-        if ratio >= 1.5:
-            # حجم بالا همراه با جهت قیمت
-            price_up = last > float(close.iloc[-2])
-            signals.append(Signal("حجم", price_up, f"حجم {ratio:.1f}× میانگین — تأیید حرکت ({label})"))
-        else:
-            signals.append(Signal("حجم", None, f"حجم عادی ({ratio:.1f}× میانگین) ({label})"))
-
-    return signals
+def analyze(rows):
+    closes = [r[4] for r in rows]
+    price = closes[-1]
+    e20, e50 = ema(closes, 20)[-1], ema(closes, 50)[-1]
+    macd = [a - b for a, b in zip(ema(closes, 12), ema(closes, 26))]
+    hist = macd[-1] - ema(macd, 9)[-1]
+    strength = rsi(closes)
+    sign = lambda x: (x > 0) - (x < 0)
+    checks = [("قیمت نسبت به EMA50", sign(price - e50)),
+              ("EMA20 نسبت به EMA50", sign(e20 - e50)),
+              ("MACD نسبت به خط سیگنال", sign(hist)),
+              (f"RSI = {strength:.0f}", 1 if strength > 55 else -1 if strength < 45 else 0)]
+    if len(closes) >= 200:
+        checks.append(("EMA50 نسبت به EMA200", sign(e50 - ema(closes, 200)[-1])))
+    score = sum(v for _, v in checks)
+    ratio = score / len(checks)
+    verdict = ("🟢 صعودی قوی" if ratio >= 0.6 else "🟢 صعودی ملایم" if ratio >= 0.2 else
+               "🔴 نزولی قوی" if ratio <= -0.6 else "🔴 نزولی ملایم" if ratio <= -0.2 else "⚪️ خنثی")
+    true_range = [max(h - l, abs(h - p[4]), abs(l - p[4])) for p, (_, _, h, l, _, _) in zip(rows, rows[1:])]
+    average_volume = sum(r[5] for r in rows[-21:-1]) / 20
+    support, resistance = levels(rows)
+    return {"price": price, "checks": checks, "verdict": verdict, "rsi": strength,
+            "atr": sum(true_range[-14:]) / 14 / price * 100,
+            "volume": rows[-1][5] / average_volume if average_volume else 0,
+            "support": support, "resistance": resistance}
 
 
-def full_analysis(symbol: str) -> dict | None:
-    """تحلیل کامل سه تایم‌فریم + سطوح."""
-    tfs = [("1H", "۱ ساعته"), ("4H", "۴ ساعته"), ("1D", "روزانه")]
-    all_signals: list[Signal] = []
-    dfs = {}
-    for bar, label in tfs:
-        df = _okx_candles(symbol, bar)
-        if df is None or len(df) < 40:
-            continue
-        dfs[bar] = df
-        all_signals.extend(analyze_tf(df, label))
-
-    if not all_signals:
-        return None
-
-    # سطوح از تایم‌فریم ۴ ساعته (یا ۱ ساعته)
-    support = resistance = None
-    for bar in ("4H", "1H", "1D"):
-        if bar in dfs:
-            support, resistance = find_levels(dfs[bar])
-            break
-
-    bull = sum(1 for s in all_signals if s.bullish is True)
-    bear = sum(1 for s in all_signals if s.bullish is False)
-    neutral = sum(1 for s in all_signals if s.bullish is None)
-    total = bull + bear + neutral
-
-    if bull > bear + 1:
-        bias = "صعودی"
-        bias_emoji = "📈"
-    elif bear > bull + 1:
-        bias = "نزولی"
-        bias_emoji = "📉"
-    else:
-        bias = "خنثی / مختلط"
-        bias_emoji = "⚖️"
-
-    return {
-        "signals": all_signals,
-        "bull": bull,
-        "bear": bear,
-        "neutral": neutral,
-        "total": total,
-        "bias": bias,
-        "bias_emoji": bias_emoji,
-        "support": support,
-        "resistance": resistance,
-        "dfs": dfs,
-        "last_price": float(dfs[next(iter(dfs))]["close"].iloc[-1]) if dfs else None,
-    }
+def chart(symbol, tf, rows, result) -> bytes:
+    closes = [r[4] for r in rows]
+    start = max(len(rows) - 90, 0)
+    view, x = rows[start:], range(len(rows) - start)
+    colors = ["#26a69a" if r[4] >= r[1] else "#ef5350" for r in view]
+    with _lock:
+        fig = Figure(figsize=(9, 6), dpi=120)
+        top, bottom = fig.subplots(2, 1, sharex=True, gridspec_kw={"height_ratios": [4, 1]})
+        top.vlines(x, [r[3] for r in view], [r[2] for r in view], colors=colors, linewidth=1)
+        top.bar(x, [abs(r[4] - r[1]) for r in view], bottom=[min(r[1], r[4]) for r in view],
+                color=colors, width=0.7)
+        for n, color in ((20, "#2962ff"), (50, "#ff9800")):
+            top.plot(x, ema(closes, n)[start:], color=color, linewidth=1.2, label=f"EMA{n}")
+        for key, color, word in (("support", "#66bb6a", "حمایت"), ("resistance", "#ef5350", "مقاومت")):
+            if result[key]:
+                top.axhline(result[key], color=color, linestyle="--", linewidth=1,
+                            label=f"{word} {result[key]:.6g}")
+        bottom.bar(x, [r[5] for r in view], color=colors, width=0.7)
+        bottom.set_title("حجم", fontsize=9)
+        top.set_title(f"{symbol}/USDT — تایم‌فریم {TIMEFRAMES[tf][0]} (UTC)")
+        top.legend(fontsize=8, loc="upper left")
+        top.grid(alpha=0.2)
+        ticks = list(x)[::15]
+        bottom.set_xticks(ticks, [time.strftime("%m-%d %H:%M", time.gmtime(view[i][0])) for i in ticks], fontsize=7)
+        fig.set_facecolor(BACKGROUND)
+        for axis in (top, bottom):
+            axis.set_facecolor(BACKGROUND)
+            axis.tick_params(colors="#b0b0b0", labelsize=8)
+            axis.title.set_color("white")
+            for spine in axis.spines.values():
+                spine.set_color("#444")
+        legend = top.get_legend()
+        legend.get_frame().set_facecolor("#2a2a3c")
+        for label in legend.get_texts():
+            label.set_color("white")
+        fig.tight_layout()
+        buffer = io.BytesIO()
+        fig.savefig(buffer, format="png")
+    return buffer.getvalue()
 
 
-def analysis_text(symbol: str, name: str, emoji: str) -> str:
-    data = full_analysis(symbol)
-    if not data:
-        return f"{emoji} *تحلیل {name}*\n\n❌ داده کافی برای تحلیل دریافت نشد. چند دقیقه بعد دوباره امتحان کنید."
-
-    lines = [
-        f"{emoji} *تحلیل تکنیکال {name}*",
-        "",
-        f"{data['bias_emoji']} جمع‌بندی: *{data['bias']}*",
-        f"از {data['total']} معیار → {data['bull']} صعودی · {data['bear']} نزولی · {data['neutral']} خنثی",
-        "",
-        "〰️〰️〰️〰️〰️〰️〰️〰️〰️",
-        "",
-    ]
-
-    for s in data["signals"]:
-        icon = "🟢" if s.bullish is True else "🔴" if s.bullish is False else "⚪️"
-        lines.append(f"{icon} {s.detail}")
-
-    lines.append("")
-    lines.append("〰️〰️〰️〰️〰️〰️〰️〰️〰️")
-    lines.append("")
-
-    if data["support"]:
-        lines.append(f"🛡️ نزدیک‌ترین حمایت: `{data['support']:,.4f}`")
-    if data["resistance"]:
-        lines.append(f"🚧 نزدیک‌ترین مقاومت: `{data['resistance']:,.4f}`")
-    if data["last_price"]:
-        lines.append(f"💵 قیمت فعلی: `{data['last_price']:,.4f}` USDT")
-
-    lines += [
-        "",
-        "_⚠️ این تحلیل صرفاً آموزشی است و توصیه مالی یا سیگنال خرید/فروش نیست._",
-        "",
-        "یار همیشگی شما ، کافی نت خوشبخت",
-    ]
-    return "\n".join(lines)
-
-
-# ---------- نمودار ----------
-
-def make_chart(symbol: str, name: str) -> bytes | None:
-    """نمودار کندلی ۴ ساعته + EMA و سطوح حمایت/مقاومت."""
-    df = _okx_candles(symbol, "4H", limit=80)
-    if df is None or len(df) < 30:
-        df = _okx_candles(symbol, "1H", limit=80)
-    if df is None or len(df) < 30:
-        return None
-
-    close = df["close"]
-    e20 = ema(close, 20)
-    e50 = ema(close, 50)
-    support, resistance = find_levels(df)
-
-    fig, ax = plt.subplots(figsize=(10, 5.5), dpi=120)
-    fig.patch.set_facecolor("#1e1e2e")
-    ax.set_facecolor("#1e1e2e")
-
-    # کندل‌ها
-    width = 0.0008 * (df.index[-1] - df.index[0]).total_seconds() / 3600
-    for i, (ts, row) in enumerate(df.iterrows()):
-        color = "#26a69a" if row["close"] >= row["open"] else "#ef5350"
-        ax.plot([ts, ts], [row["low"], row["high"]], color=color, linewidth=0.8)
-        ax.plot([ts, ts], [row["open"], row["close"]], color=color, linewidth=3.2)
-
-    ax.plot(df.index, e20, color="#42a5f5", linewidth=1.2, label="EMA 20")
-    ax.plot(df.index, e50, color="#ffb300", linewidth=1.2, label="EMA 50")
-
-    if support:
-        ax.axhline(support, color="#66bb6a", linestyle="--", linewidth=1, alpha=0.85, label=f"حمایت {support:,.2f}")
-    if resistance:
-        ax.axhline(resistance, color="#ef5350", linestyle="--", linewidth=1, alpha=0.85, label=f"مقاومت {resistance:,.2f}")
-
-    fp = font_manager.FontProperties(fname=str(Path(__file__).resolve().parent / "fonts" / "Vazirmatn-Regular.ttf")) if (Path(__file__).resolve().parent / "fonts" / "Vazirmatn-Regular.ttf").is_file() else None
-    # prefer B Nazanin if present
-    for bn in ("BNazanin.ttf", "B-Nazanin.ttf", "bnazanin.ttf"):
-        bp = Path(__file__).resolve().parent / "fonts" / bn
-        if bp.is_file():
-            fp = font_manager.FontProperties(fname=str(bp))
-            break
-    ax.set_title(f"{name} ({symbol}/USDT) — تایم‌فریم ۴ ساعته", color="white", fontsize=13, pad=10, fontproperties=fp)
-    ax.tick_params(colors="#b0b0b0", labelsize=8)
-    ax.spines["bottom"].set_color("#444")
-    ax.spines["top"].set_color("#444")
-    ax.spines["left"].set_color("#444")
-    ax.spines["right"].set_color("#444")
-    ax.yaxis.label.set_color("#b0b0b0")
-    ax.xaxis.set_major_formatter(mdates.DateFormatter("%m/%d %H:%M"))
-    fig.autofmt_xdate(rotation=25)
-    leg = ax.legend(loc="upper left", fontsize=8, facecolor="#2a2a3c", edgecolor="#444", labelcolor="white", prop=fp)
-    if fp:
-        for t in leg.get_texts():
-            t.set_fontproperties(fp)
-    ax.grid(True, alpha=0.15, color="white")
-
-    buf = io.BytesIO()
-    fig.savefig(buf, format="png", bbox_inches="tight", facecolor=fig.get_facecolor())
-    plt.close(fig)
-    buf.seek(0)
-    return buf.read()
+def report(symbol, tf):
+    """(تصویر, متن فارسی). خطا را به فراخواننده می‌دهد."""
+    rows = candles(symbol, tf)
+    a = analyze(rows)
+    marks = {1: "🟢", -1: "🔴", 0: "⚪️"}
+    level = lambda v: f"`{v:.6g}`" if v else "—"
+    lines = [f"📈 *تحلیل {symbol} - {TIMEFRAMES[tf][0]}*", f"جمع‌بندی: *{a['verdict']}*", ""]
+    lines += [f"{marks[v]} {name}" for name, v in a["checks"]]
+    lines += ["", f"حمایت: {level(a['support'])}", f"مقاومت: {level(a['resistance'])}",
+              f"نوسان (ATR): `{a['atr']:.2f}%`", f"حجم کندل آخر: `{a['volume']:.1f}` برابر میانگین"]
+    if a["rsi"] >= 70:
+        lines.append("⚠️ RSI در محدوده اشباع خرید")
+    elif a["rsi"] <= 30:
+        lines.append("⚠️ RSI در محدوده اشباع فروش")
+    others = []
+    for other in TIMEFRAMES:
+        try:
+            others.append(f"{TIMEFRAMES[other][0]}: {analyze(candles(symbol, other))['verdict']}")
+        except Exception:
+            others.append(f"{TIMEFRAMES[other][0]}: —")
+    lines += ["", "*نمای چند تایم‌فریم:*", *others, "", "_وضعیت فعلی بازار است، نه پیش‌بینی یا توصیه مالی._"]
+    return chart(symbol, tf, rows, a), "\n".join(lines)

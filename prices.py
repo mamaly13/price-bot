@@ -1,5 +1,6 @@
 """دریافت و کش قیمت‌ها. هندلرهای ربات فقط از کش می‌خوانند."""
 import logging
+import os
 import time
 
 import requests
@@ -28,10 +29,9 @@ HEADERS = {"User-Agent": "Mozilla/5.0", "Referer": "https://www.tgju.org/"}
 # هر مقدار فقط وقتی دریافتش موفق باشد ثبت می‌شود؛ هیچ قیمت پیش‌فرضی وجود ندارد.
 market: dict = {}   # symbol -> {"toman", "at", "market_time"}
 crypto: dict = {}   # symbol -> {"usd", "change", "at"}
-trend6h: dict = {}  # symbol -> (درصد, زمان)
 fear_greed: dict = {}
 # قیمت تقریبی خرید هر استارز از مسیر وب/Fragment (دلار)
-STARS_USD = 0.015
+STARS_USD = float(os.environ.get("STARS_USD") or 0.015)
 
 
 def _get(url, **kwargs):
@@ -122,19 +122,6 @@ def refresh_crypto():
                                   "change": float(item.get("usd_24h_change") or 0), "at": time.time()}
     except Exception as e:
         logger.error("CoinGecko در دسترس نیست: %s", e)
-
-
-def refresh_trends():
-    for symbol in CRYPTO:
-        try:
-            # کندل‌ها از جدید به قدیم
-            rows = _get("https://www.okx.com/api/v5/market/candles",
-                        params={"instId": f"{symbol}-USDT", "bar": "1H", "limit": 6}).json()["data"]
-            opened, close = _num(rows[-1][1]), _num(rows[0][4])
-            trend6h[symbol] = ((close - opened) / opened * 100, time.time())
-        except Exception as e:
-            logger.warning("روند %s دریافت نشد: %s", symbol, e)
-        time.sleep(0.2)
 
 
 def refresh_fear_greed():

@@ -1,6 +1,4 @@
 python-telegram-bot[job-queue,socks]==21.3
 requests
 beautifulsoup4
-numpy
-pandas
-matplotlib
+matplotlib>=3.11,<4
