@@ -1,28 +1,117 @@
 # ربات قیمت لحظه‌ای خوشبخت
 
-قیمت رمزارز، ارزهای ملی، طلا، سکه، نقره و استارز تلگرام + ماشین‌حساب سود/ضرر + تحلیل تکنیکال با نمودار.
+ربات تلگرام برای قیمت رمزارز، ارز، طلا، سکه، نقره و استارز تلگرام، همراه با ماشین‌حساب سود و ضرر، تحلیل تکنیکال با نمودار و هشدار قیمت.
 
-## منو
+## امکانات
+
+منوی اصلی:
 
 - 📊 ماشین حساب سود و ضرر
-- 💵 ارزها (دلار، یورو، درهم، لیر، پوند، ...)
-- ₿ رمزارزها (بیت‌کوین، تتر، تون، شیبا، نات‌کوین، ...)
-- 🥇 طلا و سکه
+- 💵 ارزها (دلار، یورو، درهم، لیر، پوند و ...)
+- ₿ رمزارزها (بیت‌کوین، تتر، تون، شیبا، نات‌کوین و ...) و **شاخص ترس و طمع** (آخر همین لیست)
+- 🥇 طلا، سکه و نقره
 - ⭐ استارز تلگرام
+- 🔔 هشدارهای من
 
-نوشتن مستقیم نام ارز هم کار می‌کند: `2 بیت‌کوین` یا `100 درهم`.
+نوشتن مستقیم هم کار می‌کند:
 
-## نصب
+| بنویسید | نتیجه |
+|---|---|
+| `2 بیت‌کوین` | ارزش ۲ بیت‌کوین به تومان |
+| `5 گرم طلا 18` | ارزش ۵ گرم طلای ۱۸ عیار |
+| `3 میلیون طلا` | با ۳ میلیون تومان چند گرم طلا می‌خرید |
+| `100000 تومان` | با این مبلغ از هر دارایی چقدر می‌خرید |
+| `طلا 18` یا `بیت‌کوین` | فقط قیمت |
+
+زیر پیام قیمت هر دارایی دکمه‌های **بروزرسانی** (پیام تا ۱۰ دقیقه خودکار آپدیت می‌شود)، **تحلیل کامل** (فقط رمزارزهای غیر استیبل) و **هشدار قیمت** هست.
+
+### هشدار قیمت
+
+دکمهٔ «🔔 هشدار قیمت» را بزنید و قیمت هدف را بنویسید (`۴۰ میلیون` یا `۱۰۰۰۰۰ دلار`). وقتی قیمت به آن رسید، ربات پیام می‌دهد و هشدار پاک می‌شود. هر چت حداکثر ۱۰ هشدار دارد؛ فهرست و حذف از «🔔 هشدارهای من» یا `/alerts`.
+
+## تنظیمات
+
+فایل `.env.example` را به `.env` کپی کنید:
+
+| متغیر | توضیح |
+|---|---|
+| `BOT_TOKEN` | توکن ربات از @BotFather (الزامی) |
+| `TELEGRAM_PROXY` | پروکسی تلگرام، فقط اگر سرور داخل ایران است |
+| `STARS_USD` | نرخ تقریبی هر استارز به دلار (پیش‌فرض `0.015`) |
+| `DB_PATH` | مسیر دیتابیس هشدارها (پیش‌فرض `alerts.db`؛ در داکر `/data/alerts.db`) |
+
+## اجرا با داکر (پیشنهادی)
+
+```bash
+git clone https://github.com/mamaly13/price-bot.git
+cd price-bot
+cp .env.example .env      # BOT_TOKEN را داخلش بنویسید
+docker compose up -d --build
+docker compose logs -f
+```
+
+هشدارها در volume به نام `pricebot-data` ذخیره می‌شوند و با بازسازی کانتینر پاک نمی‌شوند.
+
+به‌روزرسانی: `git pull && docker compose up -d --build`
+
+## اجرا بدون داکر (systemd)
+
+پایتون ۳.۱۱ تا ۳.۱۴:
 
 ```bash
 cd /opt
-unzip price-bot-final.zip
-mv price-bot-latest price-bot
+git clone https://github.com/mamaly13/price-bot.git
 cd price-bot
+cp .env.example .env      # BOT_TOKEN را داخلش بنویسید
 python3 -m venv venv
-source venv/bin/activate
-pip install -r requirements.txt
-systemctl restart pricebot
+venv/bin/pip install -r requirements.txt
 ```
 
-روی Python 3.14 از `python-telegram-bot>=21.6` استفاده کنید.
+فایل `/etc/systemd/system/pricebot.service`:
+
+```ini
+[Unit]
+Description=Price Bot
+After=network-online.target
+
+[Service]
+WorkingDirectory=/opt/price-bot
+EnvironmentFile=/opt/price-bot/.env
+ExecStart=/opt/price-bot/venv/bin/python telegram_price_bot.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+systemctl daemon-reload
+systemctl enable --now pricebot
+journalctl -u pricebot -f
+```
+
+به‌روزرسانی: `git pull && venv/bin/pip install -r requirements.txt && systemctl restart pricebot`
+
+## ساختار
+
+| فایل | کار |
+|---|---|
+| `telegram_price_bot.py` | هندلرها، منوها، جاب‌های زمان‌بندی‌شده |
+| `prices.py` | دریافت و کش قیمت‌ها (tgju، OKX، Binance، CoinGecko) |
+| `parsing.py` | فهمیدن متن کاربر (اعداد فارسی، نام‌ها، مقدار/مبلغ) |
+| `analysis.py` | تحلیل تکنیکال و نمودار کندلی |
+| `alerts.py` | ذخیره هشدارها در SQLite |
+| `fonts/` | فونت نمودار؛ اگر `BNazanin.ttf` بگذارید، آن اولویت دارد |
+
+## نکات
+
+- قیمت‌ها فقط از کش خوانده می‌شوند (جاب‌های پس‌زمینه کش را پر می‌کنند). قیمتی که بیشتر از ۳ دقیقه قدیمی باشد با هشدار نشان داده می‌شود و بیشتر از ۳۰ دقیقه برای محاسبه و هشدار استفاده نمی‌شود.
+- تحلیل تکنیکال آموزشی است و توصیه مالی نیست.
+
+## تست
+
+```bash
+pip install pytest
+pytest tests
+```

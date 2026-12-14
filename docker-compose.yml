@@ -3,7 +3,12 @@ services:
     build: .
     env_file: .env
     restart: unless-stopped
+    volumes:
+      - pricebot-data:/data   # هشدارهای قیمت با بازسازی کانتینر پاک نمی‌شوند
     logging:
       options:
         max-size: "10m"
         max-file: "3"
+
+volumes:
+  pricebot-data:

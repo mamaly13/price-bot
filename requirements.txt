@@ -1,6 +1,9 @@
-python-telegram-bot[job-queue,socks]>=21.6
-requests
-beautifulsoup4
-numpy
-pandas
-matplotlib
+python-telegram-bot[job-queue,socks]>=21.6,<23
+requests>=2.32,<3
+beautifulsoup4>=4.12,<5
+numpy>=2.0,<3
+pandas>=2.2,<4
+matplotlib>=3.9,<4
+# شکل‌دهی متن فارسی در نمودار (matplotlib قدیمی‌تر از ۳.۱۱ خودش این کار را نمی‌کند)
+arabic-reshaper>=3.0,<4
+python-bidi>=0.4.2,<1

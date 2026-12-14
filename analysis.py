@@ -1,52 +1,87 @@
-"""تحلیل تکنیکال حرفه‌ای + تولید نمودار کندلی برای رمزارزها."""
+"""تحلیل تکنیکال + تولید نمودار کندلی برای رمزارزها."""
 from __future__ import annotations
 
 import io
 import logging
+import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
 import matplotlib
 matplotlib.use("Agg")
-import matplotlib.pyplot as plt
+import matplotlib.ft2font
 import matplotlib.dates as mdates
 import numpy as np
 import pandas as pd
 import requests
+from matplotlib import font_manager
+from matplotlib.figure import Figure
+
+from prices import STABLE
 
 logger = logging.getLogger(__name__)
 
-# ---------- فونت فارسی نمودار ----------
-from pathlib import Path
-from matplotlib import font_manager
+# ---------- متن فارسی در نمودار ----------
+# matplotlib قدیمی حروف فارسی را خودش نمی‌چسباند و راست‌به‌چپ نمی‌کند؛ آنجا arabic-reshaper حروف
+# را می‌چسباند و python-bidi جهت را درست می‌کند. matplotlib جدید (با libraqm) این کار را خودش
+# می‌کند و اگر دوباره پردازشش کنیم خراب می‌شود؛ پس فقط وقتی لازم است پردازش می‌کنیم.
+_NATIVE_SHAPING = bool(getattr(matplotlib.ft2font, "__libraqm_version__", None))
+try:
+    import arabic_reshaper
+    try:
+        from bidi import get_display
+    except ImportError:  # نسخه‌های قدیمی python-bidi
+        from bidi.algorithm import get_display
+except ImportError:  # pragma: no cover
+    arabic_reshaper = None
+    if not _NATIVE_SHAPING:
+        logger.warning("arabic-reshaper/python-bidi نصب نیست؛ متن فارسی نمودار درست نمایش داده نمی‌شود")
 
-def _setup_persian_font():
-    """اول B Nazanin، بعد Vazirmatn."""
-    base = Path(__file__).resolve().parent / "fonts"
-    candidates = [
-        base / "BNazanin.ttf",
-        base / "B-Nazanin.ttf",
-        base / "bnazanin.ttf",
-        base / "Vazirmatn-Regular.ttf",
-        Path("/usr/share/fonts/truetype/nazanin/BNazanin.ttf"),
-    ]
-    for path in candidates:
+
+def fa(text: str) -> str:
+    """آماده‌سازی متن فارسی برای matplotlib (فقط اگر matplotlib خودش شکل‌دهی نمی‌کند)."""
+    if _NATIVE_SHAPING or arabic_reshaper is None:
+        return text
+    return get_display(arabic_reshaper.reshape(text))
+
+
+# ---------- فونت ----------
+_FONT_DIR = Path(__file__).resolve().parent / "fonts"
+_FONT_CANDIDATES = [
+    _FONT_DIR / "BNazanin.ttf",
+    _FONT_DIR / "B-Nazanin.ttf",
+    _FONT_DIR / "bnazanin.ttf",
+    _FONT_DIR / "Vazirmatn-Regular.ttf",
+    Path("/usr/share/fonts/truetype/nazanin/BNazanin.ttf"),
+]
+
+
+def _setup_font():
+    """اول B Nazanin (اگر گذاشته باشید)، بعد Vazirmatn. خروجی: FontProperties یا None."""
+    for path in _FONT_CANDIDATES:
         if path.is_file():
             font_manager.fontManager.addfont(str(path))
-            name = font_manager.FontProperties(fname=str(path)).get_name()
-            plt.rcParams["font.family"] = name
-            plt.rcParams["axes.unicode_minus"] = False
-            logger.info("فونت نمودار: %s (%s)", name, path.name)
-            return name
+            props = font_manager.FontProperties(fname=str(path))
+            matplotlib.rcParams["font.family"] = props.get_name()
+            matplotlib.rcParams["axes.unicode_minus"] = False
+            logger.info("فونت نمودار: %s (%s)", props.get_name(), path.name)
+            return props
     logger.warning("فونت فارسی پیدا نشد؛ متن نمودار ممکن است مربع شود")
     return None
 
-_PERSIAN_FONT = _setup_persian_font()
+
+FONT = _setup_font()
 
 HEADERS = {"User-Agent": "Mozilla/5.0"}
-# کش کندل: (symbol, bar) -> (df, fetched_at)
+CANDLES = 300      # برای EMA200 حداقل ۲۰۰ کندل لازم است (OKX تا ۳۰۰ می‌دهد)
+CACHE_TTL = 120    # ثانیه
+CHART_CANDLES = 80
+_BARS = {"1H": "1h", "4H": "4h", "1D": "1d"}  # نام Binance و قاعده resample
+# کش: (symbol, bar) -> (df, fetched_at). همیشه CANDLES کندل نگه می‌دارد؛ مصرف‌کننده‌ها خودشان tail می‌گیرند.
 _candle_cache: dict[tuple[str, str], tuple[pd.DataFrame, float]] = {}
-CACHE_TTL = 120  # ثانیه
+_locks: dict[tuple[str, str], threading.Lock] = {}
+_locks_guard = threading.Lock()
 
 CG_IDS = {
     "TON": "the-open-network", "USDT": "tether", "USDC": "usd-coin",
@@ -57,50 +92,6 @@ CG_IDS = {
     "BCH": "bitcoin-cash", "XLM": "stellar", "FIL": "filecoin", "AAVE": "aave",
 }
 
-def _coingecko_candles(coin_id: str, bar: str, limit: int = 120) -> pd.DataFrame | None:
-    """ساخت تقریبی OHLCV از market_chart کوین‌گکو (برای TON و نمادهای بدون صرافی)."""
-    days = {"1H": 5, "4H": 30, "1D": 180}.get(bar, 30)
-    try:
-        r = requests.get(
-            f"https://api.coingecko.com/api/v3/coins/{coin_id}/market_chart",
-            params={"vs_currency": "usd", "days": days},
-            headers=HEADERS,
-            timeout=15,
-        )
-        r.raise_for_status()
-        prices = r.json().get("prices") or []
-        volumes = {int(v[0]): v[1] for v in (r.json().get("total_volumes") or [])}
-        if len(prices) < 40:
-            return None
-        # نمونه‌برداری به صورت کندل تقریبی
-        step = {"1H": 1, "4H": 4, "1D": 24}.get(bar, 1)
-        # market_chart تقریباً هر ~5 دقیقه تا ساعتی نقطه دارد
-        rows = []
-        i = 0
-        while i < len(prices):
-            chunk = prices[i:i + max(step, 1)]
-            if not chunk:
-                break
-            vals = [c[1] for c in chunk]
-            ts = pd.to_datetime(int(chunk[0][0]), unit="ms")
-            rows.append({
-                "ts": ts,
-                "open": vals[0],
-                "high": max(vals),
-                "low": min(vals),
-                "close": vals[-1],
-                "volume": float(volumes.get(int(chunk[0][0]), 0) or 0),
-            })
-            i += max(step, 1)
-        if len(rows) < 30:
-            return None
-        df = pd.DataFrame(rows[-limit:]).set_index("ts")
-        return df
-    except Exception as e:
-        logger.warning("CoinGecko candles %s: %s", coin_id, e)
-        return None
-
-
 
 @dataclass
 class Signal:
@@ -109,75 +100,89 @@ class Signal:
     detail: str
 
 
-def _okx_candles(symbol: str, bar: str, limit: int = 120) -> pd.DataFrame | None:
-    """دریافت کندل از OKX. bar: 1H, 4H, 1D"""
-    key = (symbol, bar)
-    now = time.time()
-    if key in _candle_cache:
-        df, ts = _candle_cache[key]
-        if now - ts < CACHE_TTL:
-            return df.copy()
+# ---------- دریافت کندل ----------
 
-    # اول OKX، اگر نبود Binance
-    df = None
-    try:
-        r = requests.get(
-            "https://www.okx.com/api/v5/market/candles",
-            params={"instId": f"{symbol}-USDT", "bar": bar, "limit": str(limit)},
-            headers=HEADERS,
-            timeout=10,
-        )
-        r.raise_for_status()
-        rows = r.json().get("data") or []
-        if len(rows) >= 30:
-            data = []
-            for row in reversed(rows):
-                data.append({
-                    "ts": pd.to_datetime(int(row[0]), unit="ms"),
-                    "open": float(row[1]),
-                    "high": float(row[2]),
-                    "low": float(row[3]),
-                    "close": float(row[4]),
-                    "volume": float(row[5]),
-                })
-            df = pd.DataFrame(data).set_index("ts")
-    except Exception as e:
-        logger.debug("OKX candles %s %s: %s", symbol, bar, e)
+def _to_df(rows) -> pd.DataFrame:
+    """rows: لیست (ts_ms, open, high, low, close, volume) از قدیمی به جدید."""
+    df = pd.DataFrame(rows, columns=["ts", "open", "high", "low", "close", "volume"])
+    df["ts"] = pd.to_datetime(df["ts"].astype("int64"), unit="ms")
+    return df.set_index("ts").astype(float)
 
-    if df is None:
-        interval = {"1H": "1h", "4H": "4h", "1D": "1d"}.get(bar, "1h")
-        try:
-            r = requests.get(
-                "https://api.binance.com/api/v3/klines",
-                params={"symbol": f"{symbol}USDT", "interval": interval, "limit": limit},
-                headers=HEADERS,
-                timeout=10,
-            )
-            r.raise_for_status()
-            rows = r.json() or []
-            if len(rows) >= 30:
-                data = []
-                for row in rows:
-                    data.append({
-                        "ts": pd.to_datetime(int(row[0]), unit="ms"),
-                        "open": float(row[1]),
-                        "high": float(row[2]),
-                        "low": float(row[3]),
-                        "close": float(row[4]),
-                        "volume": float(row[5]),
-                    })
-                df = pd.DataFrame(data).set_index("ts")
-        except Exception as e:
-            logger.debug("Binance candles %s %s: %s", symbol, bar, e)
 
-    if df is None or len(df) < 30:
-        coin_id = CG_IDS.get(symbol)
-        if coin_id:
-            df = _coingecko_candles(coin_id, bar, limit)
-    if df is None or len(df) < 30:
+def _okx_candles(symbol: str, bar: str) -> pd.DataFrame | None:
+    r = requests.get("https://www.okx.com/api/v5/market/candles",
+                     params={"instId": f"{symbol}-USDT", "bar": bar, "limit": str(CANDLES)},
+                     headers=HEADERS, timeout=10)
+    r.raise_for_status()
+    rows = r.json().get("data") or []
+    # OKX جدیدترین را اول می‌دهد
+    return _to_df([(x[0], x[1], x[2], x[3], x[4], x[5]) for x in reversed(rows)]) if rows else None
+
+
+def _binance_candles(symbol: str, bar: str) -> pd.DataFrame | None:
+    r = requests.get("https://api.binance.com/api/v3/klines",
+                     params={"symbol": f"{symbol}USDT", "interval": _BARS[bar], "limit": CANDLES},
+                     headers=HEADERS, timeout=10)
+    r.raise_for_status()
+    rows = r.json() or []
+    return _to_df([(x[0], x[1], x[2], x[3], x[4], x[5]) for x in rows]) if rows else None
+
+
+def _coingecko_candles(coin_id: str, bar: str) -> pd.DataFrame | None:
+    """
+    OHLC تقریبی از market_chart کوین‌گکو (برای نمادهایی که صرافی‌های بالا ندارند).
+    کوین‌گکو برای ۲ تا ۹۰ روز داده ساعتی و برای بیشتر داده روزانه می‌دهد؛ برای همین با
+    resample به تایم‌فریم می‌رسیم، نه با گروه‌بندی تعداد ثابت نقطه. حجم تقریبی است.
+    """
+    days = {"1H": 14, "4H": 60, "1D": 365}[bar]
+    r = requests.get(f"https://api.coingecko.com/api/v3/coins/{coin_id}/market_chart",
+                     params={"vs_currency": "usd", "days": days}, headers=HEADERS, timeout=15)
+    r.raise_for_status()
+    data = r.json()
+    points = data.get("prices") or []
+    if len(points) < 40:
         return None
-    _candle_cache[key] = (df, now)
-    return df.copy()
+    price = pd.Series([p[1] for p in points], index=pd.to_datetime([p[0] for p in points], unit="ms"))
+    rule = _BARS[bar].replace("1d", "1D")
+    ohlc = price.resample(rule).ohlc().dropna()
+    volumes = data.get("total_volumes") or []
+    if volumes:
+        vol = pd.Series([v[1] for v in volumes], index=pd.to_datetime([v[0] for v in volumes], unit="ms"))
+        ohlc["volume"] = vol.resample(rule).last().reindex(ohlc.index).ffill().fillna(0.0)
+    else:
+        ohlc["volume"] = 0.0
+    ohlc.index.name = "ts"
+    return ohlc.tail(CANDLES)
+
+
+def get_candles(symbol: str, bar: str) -> pd.DataFrame | None:
+    """کندل‌های `bar` (۱H/۴H/۱D): اول OKX، بعد Binance، بعد CoinGecko. نتیجه ۲ دقیقه کش می‌شود."""
+    key = (symbol, bar)
+    with _locks_guard:
+        lock = _locks.setdefault(key, threading.Lock())
+    with lock:  # دو کاربر همزمان یک درخواست تکراری نمی‌زنند
+        cached = _candle_cache.get(key)
+        if cached and time.time() - cached[1] < CACHE_TTL:
+            return cached[0].copy()
+
+        df = None
+        providers = [("OKX", lambda: _okx_candles(symbol, bar)),
+                     ("Binance", lambda: _binance_candles(symbol, bar))]
+        if symbol in CG_IDS:
+            providers.append(("CoinGecko", lambda: _coingecko_candles(CG_IDS[symbol], bar)))
+        for name, fetch in providers:
+            try:
+                df = fetch()
+            except Exception as e:
+                logger.debug("کندل %s %s از %s: %s", symbol, bar, name, e)
+                df = None
+            if df is not None and len(df) >= 30:
+                break
+            df = None
+        if df is None:
+            return None
+        _candle_cache[key] = (df, time.time())
+        return df.copy()
 
 
 # ---------- اندیکاتورها ----------
@@ -193,7 +198,10 @@ def rsi(close: pd.Series, period: int = 14) -> pd.Series:
     avg_gain = gain.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
     avg_loss = loss.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
     rs = avg_gain / avg_loss.replace(0, np.nan)
-    return 100 - (100 / (1 + rs))
+    out = 100 - (100 / (1 + rs))
+    # بدون هیچ ضرری RSI برابر ۱۰۰ است؛ بدون هیچ حرکتی ۵۰ (نه NaN)
+    out = out.mask((avg_loss == 0) & (avg_gain > 0), 100.0)
+    return out.mask((avg_loss == 0) & (avg_gain == 0), 50.0)
 
 
 def macd(close: pd.Series, fast=12, slow=26, signal=9):
@@ -203,23 +211,11 @@ def macd(close: pd.Series, fast=12, slow=26, signal=9):
     return line, sig, hist
 
 
-def atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
-    high, low, close = df["high"], df["low"], df["close"]
-    prev_close = close.shift(1)
-    tr = pd.concat([
-        high - low,
-        (high - prev_close).abs(),
-        (low - prev_close).abs(),
-    ], axis=1).max(axis=1)
-    return tr.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
-
-
 def find_levels(df: pd.DataFrame, lookback: int = 40) -> tuple[float | None, float | None]:
     """نزدیک‌ترین حمایت و مقاومت از سقف/کف‌های محلی."""
     if len(df) < lookback + 5:
         return None, None
     window = df.iloc[-lookback:]
-    # سقف‌ها و کف‌های ساده
     highs = window["high"].values
     lows = window["low"].values
     close = float(window["close"].iloc[-1])
@@ -246,10 +242,8 @@ def analyze_tf(df: pd.DataFrame, label: str) -> list[Signal]:
     close = df["close"]
     last = float(close.iloc[-1])
 
-    # EMA
     e20 = ema(close, 20)
     e50 = ema(close, 50)
-    e200 = ema(close, 200) if len(close) >= 200 else None
     last_e20, last_e50 = float(e20.iloc[-1]), float(e50.iloc[-1])
 
     if last > last_e20 > last_e50:
@@ -259,17 +253,17 @@ def analyze_tf(df: pd.DataFrame, label: str) -> list[Signal]:
     else:
         signals.append(Signal("EMA", None, f"EMAها در هم پیچیده ({label})"))
 
-    if e200 is not None:
-        last_e200 = float(e200.iloc[-1])
+    if len(close) >= 200:
+        last_e200 = float(ema(close, 200).iloc[-1])
         if last > last_e200:
             signals.append(Signal("EMA200", True, f"قیمت بالای EMA200 — روند بلندمدت صعودی ({label})"))
         else:
             signals.append(Signal("EMA200", False, f"قیمت زیر EMA200 — روند بلندمدت نزولی ({label})"))
 
-    # RSI
-    r = rsi(close)
-    last_rsi = float(r.iloc[-1])
-    if last_rsi >= 70:
+    last_rsi = float(rsi(close).iloc[-1])
+    if np.isnan(last_rsi):
+        signals.append(Signal("RSI", None, f"RSI محاسبه نشد ({label})"))
+    elif last_rsi >= 70:
         signals.append(Signal("RSI", False, f"RSI={last_rsi:.0f} اشباع خرید ({label})"))
     elif last_rsi <= 30:
         signals.append(Signal("RSI", True, f"RSI={last_rsi:.0f} اشباع فروش ({label})"))
@@ -280,8 +274,7 @@ def analyze_tf(df: pd.DataFrame, label: str) -> list[Signal]:
     else:
         signals.append(Signal("RSI", None, f"RSI={last_rsi:.0f} خنثی ({label})"))
 
-    # MACD
-    macd_line, signal_line, hist = macd(close)
+    _, _, hist = macd(close)
     h0, h1 = float(hist.iloc[-1]), float(hist.iloc[-2])
     if h0 > 0 and h0 > h1:
         signals.append(Signal("MACD", True, f"MACD صعودی و در حال تقویت ({label})"))
@@ -294,15 +287,12 @@ def analyze_tf(df: pd.DataFrame, label: str) -> list[Signal]:
     else:
         signals.append(Signal("MACD", None, f"MACD خنثی ({label})"))
 
-    # حجم
     vol = df["volume"]
-    vol_ma = vol.rolling(20).mean()
-    last_vol, last_vol_ma = float(vol.iloc[-1]), float(vol_ma.iloc[-1])
+    last_vol, last_vol_ma = float(vol.iloc[-1]), float(vol.rolling(20).mean().iloc[-1])
     if last_vol_ma > 0:
         ratio = last_vol / last_vol_ma
         if ratio >= 1.5:
-            # حجم بالا همراه با جهت قیمت
-            price_up = last > float(close.iloc[-2])
+            price_up = last > float(close.iloc[-2])  # حجم بالا همراه با جهت قیمت
             signals.append(Signal("حجم", price_up, f"حجم {ratio:.1f}× میانگین — تأیید حرکت ({label})"))
         else:
             signals.append(Signal("حجم", None, f"حجم عادی ({ratio:.1f}× میانگین) ({label})"))
@@ -316,7 +306,7 @@ def full_analysis(symbol: str) -> dict | None:
     all_signals: list[Signal] = []
     dfs = {}
     for bar, label in tfs:
-        df = _okx_candles(symbol, bar)
+        df = get_candles(symbol, bar)
         if df is None or len(df) < 40:
             continue
         dfs[bar] = df
@@ -335,34 +325,32 @@ def full_analysis(symbol: str) -> dict | None:
     bull = sum(1 for s in all_signals if s.bullish is True)
     bear = sum(1 for s in all_signals if s.bullish is False)
     neutral = sum(1 for s in all_signals if s.bullish is None)
-    total = bull + bear + neutral
 
     if bull > bear + 1:
-        bias = "صعودی"
-        bias_emoji = "📈"
+        bias, bias_emoji = "صعودی", "📈"
     elif bear > bull + 1:
-        bias = "نزولی"
-        bias_emoji = "📉"
+        bias, bias_emoji = "نزولی", "📉"
     else:
-        bias = "خنثی / مختلط"
-        bias_emoji = "⚖️"
+        bias, bias_emoji = "خنثی / مختلط", "⚖️"
 
     return {
         "signals": all_signals,
         "bull": bull,
         "bear": bear,
         "neutral": neutral,
-        "total": total,
+        "total": bull + bear + neutral,
         "bias": bias,
         "bias_emoji": bias_emoji,
         "support": support,
         "resistance": resistance,
-        "dfs": dfs,
-        "last_price": float(dfs[next(iter(dfs))]["close"].iloc[-1]) if dfs else None,
+        "last_price": float(dfs[next(iter(dfs))]["close"].iloc[-1]),
     }
 
 
 def analysis_text(symbol: str, name: str, emoji: str) -> str:
+    if symbol in STABLE:
+        return (f"{emoji} *تحلیل {name}*\n\nاین یک استیبل‌کوین است و قیمتش تقریباً ثابت می‌ماند؛ "
+                "تحلیل تکنیکال برای آن معنی ندارد.")
     data = full_analysis(symbol)
     if not data:
         return f"{emoji} *تحلیل {name}*\n\n❌ داده کافی برای تحلیل دریافت نشد. چند دقیقه بعد دوباره امتحان کنید."
@@ -381,16 +369,13 @@ def analysis_text(symbol: str, name: str, emoji: str) -> str:
         icon = "🟢" if s.bullish is True else "🔴" if s.bullish is False else "⚪️"
         lines.append(f"{icon} {s.detail}")
 
-    lines.append("")
-    lines.append("〰️〰️〰️〰️〰️〰️〰️〰️〰️")
-    lines.append("")
+    lines += ["", "〰️〰️〰️〰️〰️〰️〰️〰️〰️", ""]
 
     if data["support"]:
         lines.append(f"🛡️ نزدیک‌ترین حمایت: `{data['support']:,.4f}`")
     if data["resistance"]:
         lines.append(f"🚧 نزدیک‌ترین مقاومت: `{data['resistance']:,.4f}`")
-    if data["last_price"]:
-        lines.append(f"💵 قیمت فعلی: `{data['last_price']:,.4f}` USDT")
+    lines.append(f"💵 قیمت فعلی: `{data['last_price']:,.4f}` USDT")
 
     lines += [
         "",
@@ -404,61 +389,53 @@ def analysis_text(symbol: str, name: str, emoji: str) -> str:
 # ---------- نمودار ----------
 
 def make_chart(symbol: str, name: str) -> bytes | None:
-    """نمودار کندلی ۴ ساعته + EMA و سطوح حمایت/مقاومت."""
-    df = _okx_candles(symbol, "4H", limit=80)
+    """نمودار کندلی ۴ ساعته (یا ۱ ساعته) + EMA و سطوح حمایت/مقاومت. فقط از Figure استفاده می‌کند
+    (نه pyplot) تا هم‌زمان در چند ترد امن باشد."""
+    if symbol in STABLE:
+        return None
+    bar, bar_label = "4H", "۴ ساعته"
+    df = get_candles(symbol, bar)
     if df is None or len(df) < 30:
-        df = _okx_candles(symbol, "1H", limit=80)
+        bar, bar_label = "1H", "۱ ساعته"
+        df = get_candles(symbol, bar)
     if df is None or len(df) < 30:
         return None
 
-    close = df["close"]
-    e20 = ema(close, 20)
-    e50 = ema(close, 50)
+    # اندیکاتورها روی همه کندل‌ها محاسبه می‌شوند تا ابتدای نمودار هم دقیق باشد، بعد برش می‌خورند
+    e20, e50 = ema(df["close"], 20), ema(df["close"], 50)
     support, resistance = find_levels(df)
+    view = df.tail(CHART_CANDLES)
+    x = mdates.date2num(view.index.to_pydatetime())
+    colors = np.where(view["close"] >= view["open"], "#26a69a", "#ef5350")
 
-    fig, ax = plt.subplots(figsize=(10, 5.5), dpi=120)
+    fig = Figure(figsize=(10, 5.5), dpi=120)
     fig.patch.set_facecolor("#1e1e2e")
+    ax = fig.add_subplot(111)
     ax.set_facecolor("#1e1e2e")
 
-    # کندل‌ها
-    width = 0.0008 * (df.index[-1] - df.index[0]).total_seconds() / 3600
-    for i, (ts, row) in enumerate(df.iterrows()):
-        color = "#26a69a" if row["close"] >= row["open"] else "#ef5350"
-        ax.plot([ts, ts], [row["low"], row["high"]], color=color, linewidth=0.8)
-        ax.plot([ts, ts], [row["open"], row["close"]], color=color, linewidth=3.2)
-
-    ax.plot(df.index, e20, color="#42a5f5", linewidth=1.2, label="EMA 20")
-    ax.plot(df.index, e50, color="#ffb300", linewidth=1.2, label="EMA 50")
-
+    ax.vlines(x, view["low"], view["high"], colors=colors, linewidth=0.8)
+    ax.vlines(x, view["open"], view["close"], colors=colors, linewidth=3.2)
+    ax.plot(x, e20.tail(CHART_CANDLES), color="#42a5f5", linewidth=1.2, label="EMA 20")
+    ax.plot(x, e50.tail(CHART_CANDLES), color="#ffb300", linewidth=1.2, label="EMA 50")
     if support:
-        ax.axhline(support, color="#66bb6a", linestyle="--", linewidth=1, alpha=0.85, label=f"حمایت {support:,.2f}")
+        ax.axhline(support, color="#66bb6a", linestyle="--", linewidth=1, alpha=0.85,
+                   label=fa(f"حمایت {support:,.4f}"))
     if resistance:
-        ax.axhline(resistance, color="#ef5350", linestyle="--", linewidth=1, alpha=0.85, label=f"مقاومت {resistance:,.2f}")
+        ax.axhline(resistance, color="#ef5350", linestyle="--", linewidth=1, alpha=0.85,
+                   label=fa(f"مقاومت {resistance:,.4f}"))
 
-    fp = font_manager.FontProperties(fname=str(Path(__file__).resolve().parent / "fonts" / "Vazirmatn-Regular.ttf")) if (Path(__file__).resolve().parent / "fonts" / "Vazirmatn-Regular.ttf").is_file() else None
-    # prefer B Nazanin if present
-    for bn in ("BNazanin.ttf", "B-Nazanin.ttf", "bnazanin.ttf"):
-        bp = Path(__file__).resolve().parent / "fonts" / bn
-        if bp.is_file():
-            fp = font_manager.FontProperties(fname=str(bp))
-            break
-    ax.set_title(f"{name} ({symbol}/USDT) — تایم‌فریم ۴ ساعته", color="white", fontsize=13, pad=10, fontproperties=fp)
+    ax.set_title(fa(f"{name} — {symbol}/USDT — تایم‌فریم {bar_label}"), color="white", fontsize=13, pad=10,
+                 fontproperties=FONT)
     ax.tick_params(colors="#b0b0b0", labelsize=8)
-    ax.spines["bottom"].set_color("#444")
-    ax.spines["top"].set_color("#444")
-    ax.spines["left"].set_color("#444")
-    ax.spines["right"].set_color("#444")
-    ax.yaxis.label.set_color("#b0b0b0")
+    for side in ("bottom", "top", "left", "right"):
+        ax.spines[side].set_color("#444")
+    ax.xaxis_date()
     ax.xaxis.set_major_formatter(mdates.DateFormatter("%m/%d %H:%M"))
     fig.autofmt_xdate(rotation=25)
-    leg = ax.legend(loc="upper left", fontsize=8, facecolor="#2a2a3c", edgecolor="#444", labelcolor="white", prop=fp)
-    if fp:
-        for t in leg.get_texts():
-            t.set_fontproperties(fp)
+    ax.margins(x=0.02)
+    ax.legend(loc="upper left", fontsize=8, facecolor="#2a2a3c", edgecolor="#444", labelcolor="white", prop=FONT)
     ax.grid(True, alpha=0.15, color="white")
 
     buf = io.BytesIO()
     fig.savefig(buf, format="png", bbox_inches="tight", facecolor=fig.get_facecolor())
-    plt.close(fig)
-    buf.seek(0)
-    return buf.read()
+    return buf.getvalue()

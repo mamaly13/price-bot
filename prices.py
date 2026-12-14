@@ -1,5 +1,11 @@
-"""دریافت و کش قیمت‌ها. هندلرهای ربات فقط از کش می‌خوانند."""
+"""
+دریافت و کش قیمت‌ها.
+
+توابع refresh_* در ترد جدا اجرا می‌شوند (refresh_job در ربات). هندلرهای ربات فقط از کش
+می‌خوانند و هیچ‌وقت درخواست شبکه نمی‌زنند، تا ربات هنگام کندی منابع قفل نشود.
+"""
 import logging
+import os
 import time
 
 import requests
@@ -7,7 +13,7 @@ from bs4 import BeautifulSoup
 
 logger = logging.getLogger(__name__)
 
-# نماد: (کلید tgju, نام)
+# نماد: کلید tgju
 TGJU_KEYS = {
     # ارزها
     "USD": "price_dollar_rl",
@@ -43,16 +49,35 @@ CRYPTO = {
     "OP": "optimism", "SUI": "sui", "PEPE": "pepe", "NOT": "notcoin",
     "BCH": "bitcoin-cash", "XLM": "stellar", "FIL": "filecoin", "AAVE": "aave",
 }
+# قیمتشان ثابت است؛ تحلیل تکنیکال و نمودار برایشان معنی ندارد
+STABLE = {"USDT", "USDC"}
 
 HEADERS = {"User-Agent": "Mozilla/5.0", "Referer": "https://www.tgju.org/"}
+
+STALE_AFTER = 180          # ثانیه: بعد از این، پیام «قیمت قدیمی است» نشان داده می‌شود
+MAX_AGE = 1800             # ثانیه: قدیمی‌تر از این دیگر قیمت نامعتبر است و محاسبه نمی‌شود
+FEAR_GREED_MAX_AGE = 6 * 3600
+COINGECKO_COOLDOWN = 60    # حداقل فاصله بین دو درخواست CoinGecko (محدودیت نرخ API رایگان)
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        value = float(os.environ.get(name, "").strip() or default)
+        return value if value > 0 else default
+    except ValueError:
+        logger.warning("مقدار %s نامعتبر است؛ پیش‌فرض %s استفاده می‌شود", name, default)
+        return default
+
+
+# قیمت تقریبی خرید هر استارز از مسیر وب/Fragment (دلار). با متغیر STARS_USD قابل تغییر است.
+STARS_USD = _env_float("STARS_USD", 0.015)
 
 # هر مقدار فقط وقتی دریافتش موفق باشد ثبت می‌شود؛ هیچ قیمت پیش‌فرضی وجود ندارد.
 market: dict = {}   # symbol -> {"toman", "at", "market_time"}
 crypto: dict = {}   # symbol -> {"usd", "change", "at"}
 trend6h: dict = {}  # symbol -> (درصد, زمان)
 fear_greed: dict = {}
-# قیمت تقریبی خرید هر استارز از مسیر وب/Fragment (دلار)
-STARS_USD = 0.015
+_last_coingecko = 0.0
 
 
 def _get(url, **kwargs):
@@ -71,6 +96,12 @@ def _num(value) -> float:
 def _store_market(symbol, rial, market_time=""):
     market[symbol] = {"toman": _num(rial) / 10, "at": time.time(), "market_time": market_time}
 
+
+def _store_crypto(symbol, last, opened):
+    crypto[symbol] = {"usd": last, "change": (last - opened) / opened * 100, "at": time.time()}
+
+
+# ---------- ارز، طلا، سکه ----------
 
 def _scrape_tgju(missing):
     """پشتیبان: خواندن جدول صفحات tgju."""
@@ -114,7 +145,11 @@ def refresh_market():
         logger.error("قیمت دریافت نشد: %s", ", ".join(sorted(missing)))
 
 
+# ---------- رمزارز ----------
+
 def refresh_crypto():
+    """OKX ← Binance ← CoinGecko (فقط برای نمادهایی که منبع قبلی نداشت)."""
+    global _last_coingecko
     missing = set(CRYPTO)
     try:
         data = _get("https://www.okx.com/api/v5/market/tickers", params={"instType": "SPOT"}).json()["data"]
@@ -122,15 +157,14 @@ def refresh_crypto():
         for symbol in list(missing):
             try:
                 t = tickers[f"{symbol}-USDT"]
-                last, opened = _num(t["last"]), _num(t["open24h"])
-                crypto[symbol] = {"usd": last, "change": (last - opened) / opened * 100, "at": time.time()}
+                _store_crypto(symbol, _num(t["last"]), _num(t["open24h"]))
                 missing.discard(symbol)
             except (KeyError, ValueError):
                 pass
     except Exception as e:
         logger.warning("OKX در دسترس نیست: %s", e)
 
-    # Binance برای نمادهایی که OKX ندارد (مثل TON)
+    # Binance برای نمادهایی که OKX ندارد
     if missing:
         try:
             data = _get("https://api.binance.com/api/v3/ticker/24hr").json()
@@ -140,8 +174,7 @@ def refresh_crypto():
                 if not t:
                     continue
                 try:
-                    last, opened = _num(t["lastPrice"]), _num(t["openPrice"])
-                    crypto[symbol] = {"usd": last, "change": (last - opened) / opened * 100, "at": time.time()}
+                    _store_crypto(symbol, _num(t["lastPrice"]), _num(t["openPrice"]))
                     missing.discard(symbol)
                 except ValueError:
                     pass
@@ -150,6 +183,10 @@ def refresh_crypto():
 
     if not missing:
         return
+    # CoinGecko محدودیت نرخ دارد؛ هر ۱۰ ثانیه صدایش نمی‌زنیم
+    if time.time() - _last_coingecko < COINGECKO_COOLDOWN:
+        return
+    _last_coingecko = time.time()
     try:
         data = _get("https://api.coingecko.com/api/v3/simple/price", params={
             "ids": ",".join(CRYPTO[s] for s in missing),
@@ -162,32 +199,45 @@ def refresh_crypto():
                                   "change": float(item.get("usd_24h_change") or 0), "at": time.time()}
     except Exception as e:
         logger.error("CoinGecko در دسترس نیست: %s", e)
-    ensure_special_cryptos()
+
+
+def _trend_okx(symbol):
+    rows = _get("https://www.okx.com/api/v5/market/candles",
+                params={"instId": f"{symbol}-USDT", "bar": "1H", "limit": 6}).json()["data"]
+    if rows and len(rows) >= 2:  # OKX: جدیدترین اول
+        opened, close = _num(rows[-1][1]), _num(rows[0][4])
+        return (close - opened) / opened * 100
+    return None
+
+
+def _trend_binance(symbol):
+    rows = _get("https://api.binance.com/api/v3/klines",
+                params={"symbol": f"{symbol}USDT", "interval": "1h", "limit": 6}).json()
+    if rows and len(rows) >= 2:  # Binance: قدیمی‌ترین اول
+        opened, close = _num(rows[0][1]), _num(rows[-1][4])
+        return (close - opened) / opened * 100
+    return None
 
 
 def refresh_trends():
+    failures = 0
     for symbol in CRYPTO:
-        ok = False
-        try:
-            rows = _get("https://www.okx.com/api/v5/market/candles",
-                        params={"instId": f"{symbol}-USDT", "bar": "1H", "limit": 6}).json()["data"]
-            if rows and len(rows) >= 2:
-                opened, close = _num(rows[-1][1]), _num(rows[0][4])
-                trend6h[symbol] = ((close - opened) / opened * 100, time.time())
-                ok = True
-        except Exception:
-            pass
-        if not ok:
+        pct = None
+        for fetch in (_trend_okx, _trend_binance):
             try:
-                # Binance: oldest first
-                rows = _get("https://api.binance.com/api/v3/klines",
-                            params={"symbol": f"{symbol}USDT", "interval": "1h", "limit": 6}).json()
-                if rows and len(rows) >= 2:
-                    opened, close = _num(rows[0][1]), _num(rows[-1][4])
-                    trend6h[symbol] = ((close - opened) / opened * 100, time.time())
-                    ok = True
+                pct = fetch(symbol)
             except Exception as e:
-                logger.warning("روند %s دریافت نشد: %s", symbol, e)
+                logger.debug("روند %s (%s): %s", symbol, fetch.__name__, e)
+            if pct is not None:
+                break
+        if pct is None:
+            failures += 1
+            if failures >= 3:  # منابع در دسترس نیستند؛ دور را زود تمام می‌کنیم
+                logger.warning("روند ۶ ساعته دریافت نشد؛ این دور رها شد")
+                return
+        else:
+            failures = 0
+            trend6h[symbol] = (pct, time.time())
         time.sleep(0.15)
 
 
@@ -199,40 +249,50 @@ def refresh_fear_greed():
         logger.warning("ترس و طمع دریافت نشد: %s", e)
 
 
+def fear_greed_value():
+    """عدد شاخص ترس و طمع، یا None اگر نیامده یا خیلی قدیمی است."""
+    if "value" not in fear_greed or time.time() - fear_greed["at"] > FEAR_GREED_MAX_AGE:
+        return None
+    return fear_greed["value"]
+
+
+# ---------- خواندن از کش (بدون شبکه) ----------
+
+def _fresh(item) -> bool:
+    return item is not None and time.time() - item["at"] <= MAX_AGE
+
+
 def unit_toman(symbol):
-    """قیمت یک واحد به تومان، یا None."""
+    """قیمت یک واحد به تومان، یا None اگر موجود نیست یا خیلی قدیمی است."""
+    usd = market.get("USD")
     if symbol == "STARS":
-        usd = market.get("USD")
-        return STARS_USD * usd["toman"] if usd else None
+        return STARS_USD * usd["toman"] if _fresh(usd) else None
     if symbol in CRYPTO:
-        if symbol not in crypto or time.time() - crypto[symbol]["at"] > 180:
-            try:
-                ensure_special_cryptos()
-            except Exception:
-                pass
-        coin, usd = crypto.get(symbol), market.get("USD")
-        return coin["usd"] * usd["toman"] if coin and usd else None
+        coin = crypto.get(symbol)
+        return coin["usd"] * usd["toman"] if _fresh(coin) and _fresh(usd) else None
     item = market.get(symbol)
-    return item["toman"] if item else None
+    return item["toman"] if _fresh(item) else None
 
 
-def ensure_special_cryptos():
-    """تضمین قیمت TON از CoinGecko وقتی در کش نیست."""
-    need = [s for s in ("TON",) if s not in crypto or time.time() - crypto[s]["at"] > 120]
-    if not need:
-        return
-    try:
-        ids = ",".join(CRYPTO[s] for s in need)
-        data = _get("https://api.coingecko.com/api/v3/simple/price", params={
-            "ids": ids, "vs_currencies": "usd", "include_24hr_change": "true",
-        }).json()
-        for symbol in need:
-            item = data.get(CRYPTO[symbol])
-            if item and item.get("usd"):
-                crypto[symbol] = {
-                    "usd": float(item["usd"]),
-                    "change": float(item.get("usd_24h_change") or 0),
-                    "at": time.time(),
-                }
-    except Exception as e:
-        logger.warning("ensure_special_cryptos: %s", e)
+def price_in(symbol, unit):
+    """قیمت یک واحد به «toman» یا «usd»، یا None."""
+    if unit == "toman":
+        return unit_toman(symbol)
+    if symbol in CRYPTO:
+        coin = crypto.get(symbol)
+        return coin["usd"] if _fresh(coin) else None
+    toman, usd = unit_toman(symbol), unit_toman("USD")
+    return toman / usd if toman and usd else None
+
+
+def data_age(symbol):
+    """سن (ثانیه) قدیمی‌ترین داده‌ای که قیمت این نماد از آن ساخته می‌شود، یا None."""
+    if symbol == "STARS":
+        items = [market.get("USD")]
+    elif symbol in CRYPTO:
+        items = [crypto.get(symbol), market.get("USD")]
+    else:
+        items = [market.get(symbol)]
+    if any(i is None for i in items):
+        return None
+    return time.time() - min(i["at"] for i in items)

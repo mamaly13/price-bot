@@ -4,6 +4,16 @@ import re
 _DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩يك", "01234567890123456789یک")
 _MULTIPLIERS = {"هزار": 1e3, "میلیون": 1e6, "ملیون": 1e6, "میلیارد": 1e9}
 _NUMBER = r"(\d+(?:\.\d+)?)\s*(هزار|میلیون|ملیون|میلیارد)?"
+# کلماتی که کنار عدد می‌آیند و جزو اسم دارایی نیستند
+_FILLERS = {"تومان", "به", "گرم", "عدد", "تا"}
+
+
+def normalize(text: str) -> str:
+    t = text.translate(_DIGITS).lower().replace("\u200c", " ").replace("٫", ".")
+    t = re.sub(r"(?<=\d)[,٬،](?=\d)", "", t)
+    t = t.replace("تومن", "تومان")
+    return " ".join(t.split())
+
 
 _NAMES = {
     "BTC": "btc,bitcoin,بیت کوین,بیتکوین",
@@ -59,14 +69,38 @@ _NAMES = {
     "SILVER": "silver,نقره,نقره 999",
     "STARS": "stars,star,استارز,استارز تلگرام,ستاره,ستاره تلگرام,telegram stars",
 }
-ALIASES = {name: symbol for symbol, names in _NAMES.items() for name in names.split(",")}
+# فقط برای نوشتن نام بدون عدد (با عدد معنی «مقدار» ندارند)
+_BARE_ONLY_NAMES = {
+    "FEAR_GREED": "fear greed,fear and greed,fng,ترس و طمع,شاخص ترس و طمع,شاخص ترس طمع,ترس طمع",
+}
+
+# کلمه‌های عمومی که اگر تنها نوشته شوند احتمالاً قصد قیمت گرفتن نیست
+# («سوی»، «ین»، «not»، «link» ...). با عدد کنارشان («2 sol») همچنان کار می‌کنند.
+_AMBIGUOUS_BARE_NAMES = ("not,link,try,near,op,dot,uni,apt,sol,fil,ada,sui,sar,star,"
+                         "سوی,نیر,ین,اتم")
+
+ALIASES = {normalize(name): symbol for symbol, names in _NAMES.items() for name in names.split(",")}
+_BARE_ONLY = {normalize(name): symbol for symbol, names in _BARE_ONLY_NAMES.items() for name in names.split(",")}
+_AMBIGUOUS_BARE = {normalize(n) for n in _AMBIGUOUS_BARE_NAMES.split(",")}
+# جستجوی بدون فاصله: «بیتکوین» و «بیت کوین»، «طلای24» و «طلای 24»
+_FLAT = {name.replace(" ", ""): symbol for name, symbol in ALIASES.items()}
+_FLAT_BARE = {**_FLAT, **{name.replace(" ", ""): symbol for name, symbol in _BARE_ONLY.items()}}
 
 
-def normalize(text: str) -> str:
-    t = text.translate(_DIGITS).lower().replace("\u200c", " ").replace("٫", ".")
-    t = re.sub(r"(?<=\d)[,٬،](?=\d)", "", t)
-    t = t.replace("تومن", "تومان")
-    return " ".join(t.split())
+def lookup_name(text: str, bare: bool = False):
+    """
+    نماد دارایی از روی نامش، یا None.
+    bare=True: متن کاربر فقط یک نام است (بدون عدد)؛ کلمه‌های مبهم نادیده گرفته می‌شوند
+    و نام‌هایی مثل «ترس و طمع» هم قبول می‌شوند.
+    """
+    key = normalize(text)
+    if not key or (bare and key in _AMBIGUOUS_BARE):
+        return None
+    if key in ALIASES:
+        return ALIASES[key]
+    if bare and key in _BARE_ONLY:
+        return _BARE_ONLY[key]
+    return (_FLAT_BARE if bare else _FLAT).get(key.replace(" ", ""))
 
 
 def parse_price(text: str):
@@ -85,24 +119,31 @@ def parse_asset(text: str):
     """
     «۰.۰۵ بیت‌کوین» ← تعداد | «۳ میلیون طلا» / «500000 تومان اتریوم» ← مبلغ
     خروجی: (عدد, نماد, مبلغ_است) یا None. نماد None یعنی فقط مبلغ تومانی.
+
+    اگر کل متن خودش اسم یک دارایی باشد («طلا 18»، «نقره 999») مقداری در آن نیست
+    و None برمی‌گردد؛ نمایش قیمت را text_handler با lookup_name انجام می‌دهد.
     """
     t = normalize(text)
+    if lookup_name(t) is not None:
+        return None
     numbers = list(re.finditer(_NUMBER, t))
     if not numbers:
         return None
-    # «24» و «18» و «999» جزو اسم دارایی‌اند؛ مقدار، اولین عدد متن یا آخرین آن است
+    # «24» و «18» و «999» می‌توانند جزو اسم دارایی باشند؛ مقدار یا اولین عدد متن
+    # است (اول متن) یا آخرین عدد (آخر متن، فقط با کلمه‌هایی مثل «گرم» یا «تومان» بعدش)
     for m in (numbers[0], numbers[-1]):
-        if m.start() != 0 and m.end() != len(t) and not t[m.end():].strip().startswith("تومان"):
+        before, after = t[:m.start()], t[m.end():]
+        if before.strip() and not all(w in _FILLERS for w in after.split()):
             continue
-        rest = f"{t[:m.start()]} {t[m.end():]}"
-        is_money = "تومان" in rest or m.group(2) in ("هزار", "میلیون", "ملیون", "میلیارد")
-        words = [w for w in rest.split() if w not in ("تومان", "به", "گرم", "عدد", "تا")]
-        name = " ".join(words)
+        rest = f"{before} {after}"
+        is_money = "تومان" in rest or m.group(2) in _MULTIPLIERS
+        name = " ".join(w for w in rest.split() if w not in _FILLERS)
         value = float(m.group(1)) * _MULTIPLIERS.get(m.group(2), 1)
         if value <= 0:
             return None
         if not name and "تومان" in rest:
             return value, None, True
-        if name in ALIASES:
-            return value, ALIASES[name], is_money
+        symbol = lookup_name(name)
+        if symbol:
+            return value, symbol, is_money
     return None
