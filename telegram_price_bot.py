@@ -21,6 +21,8 @@ from parsing import lookup_name, parse_asset, parse_price
 logging.basicConfig(format="%(asctime)s %(name)s %(levelname)s %(message)s", level=logging.INFO)
 # httpx آدرس کامل درخواست (شامل توکن ربات) را لاگ می‌کند
 logging.getLogger("httpx").setLevel(logging.WARNING)
+# هر ۱۰ ثانیه برای هر جاب «Running job / executed successfully» لاگ می‌کند و ژورنال را پر می‌کند
+logging.getLogger("apscheduler").setLevel(logging.WARNING)
 logger = logging.getLogger("bot")
 
 FOOTER = "یار همیشگی شما ، کافی نت خوشبخت"
@@ -576,7 +578,7 @@ async def on_button(update, context):
             if chart:
                 await context.bot.send_photo(
                     chat_id, photo=InputFile(io.BytesIO(chart), filename=f"{symbol}_chart.png"),
-                    caption=f"📊 نمودار {name} ({symbol}/USDT)")
+                    caption=f"📊 نمودار {name} ({prices.exchange_symbol(symbol)}/USDT)")
         except RetryAfter:
             raise
         except Exception:

@@ -32,7 +32,7 @@ _NAMES = {
     "LINK": "link,chainlink,چین لینک,چین‌لینک",
     "SHIB": "shib,shiba,شیبا",
     "DOT": "dot,polkadot,پولکادات",
-    "MATIC": "matic,polygon,پالیگان,پولیگان",
+    "MATIC": "matic,pol,polygon,پالیگان,پولیگان",
     "NEAR": "near,نیر",
     "ATOM": "atom,cosmos,اتم,کاسموس",
     "UNI": "uni,uniswap,یونی سواپ,یونی‌سواپ",

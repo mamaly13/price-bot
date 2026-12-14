@@ -22,6 +22,8 @@ from parsing import lookup_name, parse_asset, parse_price  # noqa: E402
     ("اتریوم 500000 تومان", (500000.0, "ETH", True)),
     ("10 میلیون تومان", (10_000_000.0, None, True)),
     ("2 sol", (2.0, "SOL", False)),
+    ("10 pol", (10.0, "MATIC", False)),
+    ("۱۰ پالیگان", (10.0, "MATIC", False)),
 ])
 def test_parse_asset(text, expected):
     assert parse_asset(text) == expected
@@ -35,7 +37,7 @@ def test_parse_asset_none(text):
 
 @pytest.mark.parametrize("text,expected", [
     ("طلا 18", "GOLD18"), ("بیت‌کوین", "BTC"), ("بیتکوین", "BTC"), ("ترس و طمع", "FEAR_GREED"),
-    ("fng", "FEAR_GREED"), ("سکه", "SEKKE_BAHAR"), ("استارز", "STARS"),
+    ("fng", "FEAR_GREED"), ("سکه", "SEKKE_BAHAR"), ("استارز", "STARS"), ("پالیگان", "MATIC"), ("pol", "MATIC"),
     ("not", None), ("سوی", None), ("xyz", None),
 ])
 def test_lookup_bare(text, expected):

@@ -18,7 +18,7 @@ import requests
 from matplotlib import font_manager
 from matplotlib.figure import Figure
 
-from prices import STABLE
+from prices import CRYPTO, STABLE, exchange_symbol, get_binance
 
 logger = logging.getLogger(__name__)
 
@@ -83,14 +83,6 @@ _candle_cache: dict[tuple[str, str], tuple[pd.DataFrame, float]] = {}
 _locks: dict[tuple[str, str], threading.Lock] = {}
 _locks_guard = threading.Lock()
 
-CG_IDS = {
-    "TON": "the-open-network", "USDT": "tether", "USDC": "usd-coin",
-    "AVAX": "avalanche-2", "LINK": "chainlink", "SHIB": "shiba-inu",
-    "DOT": "polkadot", "MATIC": "matic-network", "NEAR": "near",
-    "ATOM": "cosmos", "UNI": "uniswap", "APT": "aptos", "ARB": "arbitrum",
-    "OP": "optimism", "SUI": "sui", "PEPE": "pepe", "NOT": "notcoin",
-    "BCH": "bitcoin-cash", "XLM": "stellar", "FIL": "filecoin", "AAVE": "aave",
-}
 
 
 @dataclass
@@ -111,7 +103,7 @@ def _to_df(rows) -> pd.DataFrame:
 
 def _okx_candles(symbol: str, bar: str) -> pd.DataFrame | None:
     r = requests.get("https://www.okx.com/api/v5/market/candles",
-                     params={"instId": f"{symbol}-USDT", "bar": bar, "limit": str(CANDLES)},
+                     params={"instId": f"{exchange_symbol(symbol)}-USDT", "bar": bar, "limit": str(CANDLES)},
                      headers=HEADERS, timeout=10)
     r.raise_for_status()
     rows = r.json().get("data") or []
@@ -120,10 +112,8 @@ def _okx_candles(symbol: str, bar: str) -> pd.DataFrame | None:
 
 
 def _binance_candles(symbol: str, bar: str) -> pd.DataFrame | None:
-    r = requests.get("https://api.binance.com/api/v3/klines",
-                     params={"symbol": f"{symbol}USDT", "interval": _BARS[bar], "limit": CANDLES},
-                     headers=HEADERS, timeout=10)
-    r.raise_for_status()
+    r = get_binance("https://api.binance.com/api/v3/klines",
+                    params={"symbol": f"{exchange_symbol(symbol)}USDT", "interval": _BARS[bar], "limit": CANDLES})
     rows = r.json() or []
     return _to_df([(x[0], x[1], x[2], x[3], x[4], x[5]) for x in rows]) if rows else None
 
@@ -165,21 +155,25 @@ def get_candles(symbol: str, bar: str) -> pd.DataFrame | None:
         if cached and time.time() - cached[1] < CACHE_TTL:
             return cached[0].copy()
 
-        df = None
+        df, errors = None, []
         providers = [("OKX", lambda: _okx_candles(symbol, bar)),
                      ("Binance", lambda: _binance_candles(symbol, bar))]
-        if symbol in CG_IDS:
-            providers.append(("CoinGecko", lambda: _coingecko_candles(CG_IDS[symbol], bar)))
+        if symbol in CRYPTO:
+            providers.append(("CoinGecko", lambda: _coingecko_candles(CRYPTO[symbol], bar)))
         for name, fetch in providers:
             try:
                 df = fetch()
             except Exception as e:
-                logger.debug("کندل %s %s از %s: %s", symbol, bar, name, e)
+                errors.append(f"{name}: {e}")
                 df = None
-            if df is not None and len(df) >= 30:
+            else:
+                if df is None or len(df) < 30:
+                    errors.append(f"{name}: داده کافی نبود")
+                    df = None
+            if df is not None:
                 break
-            df = None
         if df is None:
+            logger.warning("کندل %s %s از هیچ منبعی دریافت نشد (%s)", symbol, bar, " | ".join(errors))
             return None
         _candle_cache[key] = (df, time.time())
         return df.copy()
@@ -424,7 +418,7 @@ def make_chart(symbol: str, name: str) -> bytes | None:
         ax.axhline(resistance, color="#ef5350", linestyle="--", linewidth=1, alpha=0.85,
                    label=fa(f"مقاومت {resistance:,.4f}"))
 
-    ax.set_title(fa(f"{name} — {symbol}/USDT — تایم‌فریم {bar_label}"), color="white", fontsize=13, pad=10,
+    ax.set_title(fa(f"{name} — {exchange_symbol(symbol)}/USDT — تایم‌فریم {bar_label}"), color="white", fontsize=13, pad=10,
                  fontproperties=FONT)
     ax.tick_params(colors="#b0b0b0", labelsize=8)
     for side in ("bottom", "top", "left", "right"):

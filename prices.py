@@ -44,11 +44,14 @@ CRYPTO = {
     "XRP": "ripple", "ADA": "cardano", "DOGE": "dogecoin", "TRX": "tron",
     "TON": "the-open-network", "LTC": "litecoin",
     "USDT": "tether", "USDC": "usd-coin", "AVAX": "avalanche-2", "LINK": "chainlink",
-    "SHIB": "shiba-inu", "DOT": "polkadot", "MATIC": "matic-network", "NEAR": "near",
+    "SHIB": "shiba-inu", "DOT": "polkadot", "MATIC": "polygon-ecosystem-token", "NEAR": "near",
     "ATOM": "cosmos", "UNI": "uniswap", "APT": "aptos", "ARB": "arbitrum",
     "OP": "optimism", "SUI": "sui", "PEPE": "pepe", "NOT": "notcoin",
     "BCH": "bitcoin-cash", "XLM": "stellar", "FIL": "filecoin", "AAVE": "aave",
 }
+# نماد ما ← نماد در صرافی‌ها. توکن MATIC پالیگان در سپتامبر ۲۰۲۴ به POL تبدیل شد و
+# جفت‌ارز MATIC-USDT از OKX و Binance حذف شده است.
+EXCHANGE_SYMBOL = {"MATIC": "POL"}
 # قیمتشان ثابت است؛ تحلیل تکنیکال و نمودار برایشان معنی ندارد
 STABLE = {"USDT", "USDC"}
 
@@ -58,6 +61,8 @@ STALE_AFTER = 180          # ثانیه: بعد از این، پیام «قیم�
 MAX_AGE = 1800             # ثانیه: قدیمی‌تر از این دیگر قیمت نامعتبر است و محاسبه نمی‌شود
 FEAR_GREED_MAX_AGE = 6 * 3600
 COINGECKO_COOLDOWN = 60    # حداقل فاصله بین دو درخواست CoinGecko (محدودیت نرخ API رایگان)
+BINANCE_BLOCKED_BACKOFF = 1800  # اگر Binance از منطقه سرور بلاک باشد (451/403)
+BINANCE_ERROR_BACKOFF = 60      # خطای موقت (قطعی شبکه، 5xx)
 
 
 def _env_float(name: str, default: float) -> float:
@@ -78,12 +83,41 @@ crypto: dict = {}   # symbol -> {"usd", "change", "at"}
 trend6h: dict = {}  # symbol -> (درصد, زمان)
 fear_greed: dict = {}
 _last_coingecko = 0.0
+_binance_down_until = 0.0
+_okx_missing_logged: set = set()
+
+
+def exchange_symbol(symbol: str) -> str:
+    return EXCHANGE_SYMBOL.get(symbol, symbol)
 
 
 def _get(url, **kwargs):
     r = requests.get(url, timeout=8, headers=HEADERS, **kwargs)
     r.raise_for_status()
     return r
+
+
+def binance_available() -> bool:
+    return time.time() >= _binance_down_until
+
+
+def get_binance(url, **kwargs):
+    """
+    درخواست به Binance با backoff. بعضی سرورها (مثل AWS آمریکا) از Binance خطای 451 می‌گیرند؛
+    در این حالت تا نیم ساعت دوباره امتحان نمی‌کنیم و هر ۱۰ ثانیه لاگ خطا نمی‌ریزیم.
+    """
+    global _binance_down_until
+    if not binance_available():
+        raise RuntimeError("Binance موقتاً کنار گذاشته شده")
+    try:
+        return _get(url, **kwargs)
+    except requests.RequestException as e:
+        code = getattr(getattr(e, "response", None), "status_code", None)
+        wait = BINANCE_BLOCKED_BACKOFF if code in (403, 451) else BINANCE_ERROR_BACKOFF
+        _binance_down_until = time.time() + wait
+        reason = f"از این سرور بلاک است (HTTP {code})" if code in (403, 451) else f"در دسترس نیست: {e}"
+        logger.warning("Binance %s؛ %d دقیقه کنار گذاشته می‌شود", reason, wait // 60)
+        raise
 
 
 def _num(value) -> float:
@@ -156,7 +190,7 @@ def refresh_crypto():
         tickers = {t["instId"]: t for t in data}
         for symbol in list(missing):
             try:
-                t = tickers[f"{symbol}-USDT"]
+                t = tickers[f"{exchange_symbol(symbol)}-USDT"]
                 _store_crypto(symbol, _num(t["last"]), _num(t["open24h"]))
                 missing.discard(symbol)
             except (KeyError, ValueError):
@@ -164,13 +198,17 @@ def refresh_crypto():
     except Exception as e:
         logger.warning("OKX در دسترس نیست: %s", e)
 
-    # Binance برای نمادهایی که OKX ندارد
-    if missing:
+    if missing and not _okx_missing_logged:
+        _okx_missing_logged.update(missing)
+        logger.info("این نمادها در OKX پیدا نشدند و از منبع‌های دیگر گرفته می‌شوند: %s", ", ".join(sorted(missing)))
+
+    # Binance برای نمادهایی که OKX ندارد (اگر از این سرور در دسترس باشد)
+    if missing and binance_available():
         try:
-            data = _get("https://api.binance.com/api/v3/ticker/24hr").json()
+            data = get_binance("https://api.binance.com/api/v3/ticker/24hr").json()
             by_symbol = {t["symbol"]: t for t in data}
             for symbol in list(missing):
-                t = by_symbol.get(f"{symbol}USDT")
+                t = by_symbol.get(f"{exchange_symbol(symbol)}USDT")
                 if not t:
                     continue
                 try:
@@ -179,7 +217,7 @@ def refresh_crypto():
                 except ValueError:
                     pass
         except Exception as e:
-            logger.warning("Binance در دسترس نیست: %s", e)
+            logger.debug("Binance: %s", e)  # علتش را get_binance یک‌بار لاگ کرده
 
     if not missing:
         return
@@ -203,7 +241,7 @@ def refresh_crypto():
 
 def _trend_okx(symbol):
     rows = _get("https://www.okx.com/api/v5/market/candles",
-                params={"instId": f"{symbol}-USDT", "bar": "1H", "limit": 6}).json()["data"]
+                params={"instId": f"{exchange_symbol(symbol)}-USDT", "bar": "1H", "limit": 6}).json()["data"]
     if rows and len(rows) >= 2:  # OKX: جدیدترین اول
         opened, close = _num(rows[-1][1]), _num(rows[0][4])
         return (close - opened) / opened * 100
@@ -211,8 +249,8 @@ def _trend_okx(symbol):
 
 
 def _trend_binance(symbol):
-    rows = _get("https://api.binance.com/api/v3/klines",
-                params={"symbol": f"{symbol}USDT", "interval": "1h", "limit": 6}).json()
+    rows = get_binance("https://api.binance.com/api/v3/klines",
+                params={"symbol": f"{exchange_symbol(symbol)}USDT", "interval": "1h", "limit": 6}).json()
     if rows and len(rows) >= 2:  # Binance: قدیمی‌ترین اول
         opened, close = _num(rows[0][1]), _num(rows[-1][4])
         return (close - opened) / opened * 100
@@ -224,6 +262,8 @@ def refresh_trends():
     for symbol in CRYPTO:
         pct = None
         for fetch in (_trend_okx, _trend_binance):
+            if fetch is _trend_binance and not binance_available():
+                continue
             try:
                 pct = fetch(symbol)
             except Exception as e:
