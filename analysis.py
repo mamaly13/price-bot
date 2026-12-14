@@ -17,7 +17,9 @@ import pandas as pd
 import requests
 from matplotlib import font_manager
 from matplotlib.figure import Figure
+from matplotlib.ticker import FuncFormatter
 
+from formatting import axis_decimals, decimals_for, fmt_price, pct_from
 from prices import CRYPTO, STABLE, exchange_symbol, get_binance
 
 logger = logging.getLogger(__name__)
@@ -365,11 +367,13 @@ def analysis_text(symbol: str, name: str, emoji: str) -> str:
 
     lines += ["", "〰️〰️〰️〰️〰️〰️〰️〰️〰️", ""]
 
+    last = data["last_price"]
+    d = decimals_for(last, data["support"], data["resistance"])  # اعشار مشترک و قابل تفکیک
     if data["support"]:
-        lines.append(f"🛡️ نزدیک‌ترین حمایت: `{data['support']:,.4f}`")
+        lines.append(f"🛡️ نزدیک‌ترین حمایت: `{fmt_price(data['support'], d)}` ({pct_from(data['support'], last)})")
     if data["resistance"]:
-        lines.append(f"🚧 نزدیک‌ترین مقاومت: `{data['resistance']:,.4f}`")
-    lines.append(f"💵 قیمت فعلی: `{data['last_price']:,.4f}` USDT")
+        lines.append(f"🚧 نزدیک‌ترین مقاومت: `{fmt_price(data['resistance'], d)}` ({pct_from(data['resistance'], last)})")
+    lines.append(f"💵 قیمت فعلی: `{fmt_price(last, d)}` USDT")
 
     lines += [
         "",
@@ -398,6 +402,8 @@ def make_chart(symbol: str, name: str) -> bytes | None:
     # اندیکاتورها روی همه کندل‌ها محاسبه می‌شوند تا ابتدای نمودار هم دقیق باشد، بعد برش می‌خورند
     e20, e50 = ema(df["close"], 20), ema(df["close"], 50)
     support, resistance = find_levels(df)
+    last = float(df["close"].iloc[-1])
+    d = decimals_for(last, support, resistance)
     view = df.tail(CHART_CANDLES)
     x = mdates.date2num(view.index.to_pydatetime())
     colors = np.where(view["close"] >= view["open"], "#26a69a", "#ef5350")
@@ -413,16 +419,18 @@ def make_chart(symbol: str, name: str) -> bytes | None:
     ax.plot(x, e50.tail(CHART_CANDLES), color="#ffb300", linewidth=1.2, label="EMA 50")
     if support:
         ax.axhline(support, color="#66bb6a", linestyle="--", linewidth=1, alpha=0.85,
-                   label=fa(f"حمایت {support:,.4f}"))
+                   label=fa(f"حمایت {fmt_price(support, d)}"))
     if resistance:
         ax.axhline(resistance, color="#ef5350", linestyle="--", linewidth=1, alpha=0.85,
-                   label=fa(f"مقاومت {resistance:,.4f}"))
+                   label=fa(f"مقاومت {fmt_price(resistance, d)}"))
 
     ax.set_title(fa(f"{name} — {exchange_symbol(symbol)}/USDT — تایم‌فریم {bar_label}"), color="white", fontsize=13, pad=10,
                  fontproperties=FONT)
     ax.tick_params(colors="#b0b0b0", labelsize=8)
     for side in ("bottom", "top", "left", "right"):
         ax.spines[side].set_color("#444")
+    axis_d = axis_decimals(last)
+    ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: fmt_price(v, axis_d)))  # بدون نماد علمی (3e-6)
     ax.xaxis_date()
     ax.xaxis.set_major_formatter(mdates.DateFormatter("%m/%d %H:%M"))
     fig.autofmt_xdate(rotation=25)

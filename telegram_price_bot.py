@@ -16,6 +16,7 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, Con
 import alerts
 import analysis
 import prices
+from formatting import price_decimals
 from parsing import lookup_name, parse_asset, parse_price
 
 logging.basicConfig(format="%(asctime)s %(name)s %(levelname)s %(message)s", level=logging.INFO)
@@ -96,7 +97,8 @@ def fmt(n: float) -> str:
         return f"{n:,.0f}"
     if n >= 1:
         return f"{n:,.2f}"
-    return f"{n:.8f}".rstrip("0").rstrip(".")
+    # ارزهای خیلی ارزان (پپه، شیبا ...): حداقل ۴ رقم معنی‌دار
+    return f"{n:.{price_decimals(n)}f}".rstrip("0").rstrip(".")
 
 
 def now_line() -> str:
@@ -201,7 +203,7 @@ def conversion_text(value, symbol, is_money) -> str:
     if is_money:
         text = f"{emoji} *{fmt(value)} تومان*\n\n🔸 معادل: `{fmt(value / unit)}` {label} {name}"
     else:
-        amount = f"{value:,.8f}".rstrip("0").rstrip(".")
+        amount = f"{value:,.{max(8, price_decimals(value))}f}".rstrip("0").rstrip(".")
         text = f"{emoji} *{' '.join(filter(None, [amount, label, name]))}*\n\n🟢 معادل: `{fmt(value * unit)}` تومان"
     return text + stale_note([symbol])
 
